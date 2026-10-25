@@ -27,6 +27,8 @@ import bisect
 import contextlib
 import logging
 import os
+import struct
+import time
 from hashlib import sha1
 from io import BytesIO
 
@@ -44,11 +46,40 @@ from pyrogram.errors import (
     ServiceUnavailable,
 )
 from pyrogram.raw.all import layer
-from pyrogram.raw.core import FutureSalts, Int, MsgContainer, TLObject
+from pyrogram.raw.core import FutureSalts, MsgContainer, TLObject
 
 from .internals import MsgFactory, MsgId
 
 log = logging.getLogger(__name__)
+
+
+def _serialize_file_part(data: TLObject) -> bytes | None:
+    """Serialize upload.saveFilePart/saveBigFilePart with struct packing.
+
+    The generic ``TLObject.write()`` round-trip allocates a BytesIO and a
+    handful of intermediate frames per call; on a 512 KiB part sent dozens of
+    times per second per session that cost is measurable. ``struct.pack`` for
+    the fixed header plus the TL ``bytes`` framing inline skips all of it.
+    """
+    if isinstance(data, raw.functions.upload.SaveBigFilePart):
+        header = struct.pack(
+            "<Iqii", data.ID, data.file_id, data.file_part, data.file_total_parts
+        )
+    elif isinstance(data, raw.functions.upload.SaveFilePart):
+        header = struct.pack("<Iqi", data.ID, data.file_id, data.file_part)
+    else:
+        return None
+
+    length = len(data.bytes)
+
+    if length > 253:
+        prefix = b"\xfe" + length.to_bytes(3, "little")
+        padding = -length % 4
+    else:
+        prefix = bytes((length,))
+        padding = -(length + 1) % 4
+
+    return b"".join((header, prefix, data.bytes, bytes(padding)))
 
 
 class Result:
@@ -57,14 +88,40 @@ class Result:
         self.event = asyncio.Event()
 
 
+class ConnectionLost:
+    """Sentinel stored in pending results when the transport dies.
+
+    Lets ``send()`` tell "the reply never came" apart from "the session was
+    torn down": the former retries the request, the latter should first let
+    the connection come back.
+    """
+
+
 class Session:
     START_TIMEOUT = 2
     WAIT_TIMEOUT = 15
+    # Media requests carry 512 KiB payloads and share a socket with a handful
+    # of sibling in-flight parts, so they get a much longer window than the
+    # 15s control default before being declared timed out (wzgram).
+    MEDIA_WAIT_TIMEOUT = int(os.environ.get("PYROBLACK_MEDIA_TIMEOUT", 60))
     SLEEP_THRESHOLD = 10
     MAX_RETRIES = 10
     ACKS_THRESHOLD = 10
     PING_INTERVAL = 5
     STORED_MSG_IDS_MAX_SIZE = 1000 * 2
+    MAX_SKEW_AHEAD = 30
+    MAX_SKEW_BEHIND = 300
+    MAX_SKEW_BREACHES = 3
+    # Concurrent packet handlers per session and in-flight invokes per media
+    # session — bounds memory and keeps one loaded lane from stacking an
+    # unbounded number of pending requests.
+    MAX_INFLIGHT_PACKETS = int(os.environ.get("PYROBLACK_MAX_INFLIGHT_PACKETS", 16))
+    MAX_INFLIGHT_MEDIA = int(os.environ.get("PYROBLACK_MAX_INFLIGHT_MEDIA", 6))
+    # Below this size crypto runs inline on the loop: a thread hand-off costs a
+    # flat ~100us while decrypting a small packet costs microseconds. Only used
+    # when the native MTProto pack/unpack is available — the pure-Python IGE is
+    # never allowed to stall the loop.
+    INLINE_CRYPTO_MAX = int(os.environ.get("PYROBLACK_INLINE_CRYPTO_MAX", 32 * 1024))
 
     # pyroblack <= 2.7.6 tuning knobs. ``start()`` now uses exponential backoff
     # instead of the fixed reconnect window these described, so RECONNECT_THRESHOLD
@@ -94,6 +151,8 @@ class Session:
         test_mode: bool,
         is_media: bool = False,
         is_cdn: bool = False,
+        server_address: str | None = None,
+        port: int | None = None,
     ) -> None:
         self.client = client
         self.dc_id = dc_id
@@ -101,6 +160,8 @@ class Session:
         self.test_mode = test_mode
         self.is_media = is_media
         self.is_cdn = is_cdn
+        self.server_address = server_address
+        self.port = port
 
         self.connection = None
 
@@ -117,6 +178,13 @@ class Session:
 
         self.stored_msg_ids = []
 
+        self._handler_lock = asyncio.Lock()
+        self._packet_tasks = set()
+        self._packet_semaphore = asyncio.Semaphore(Session.MAX_INFLIGHT_PACKETS)
+        self._invoke_semaphore = (
+            asyncio.Semaphore(Session.MAX_INFLIGHT_MEDIA) if is_media else None
+        )
+
         self.ping_task = None
         self.ping_task_event = asyncio.Event()
 
@@ -130,102 +198,150 @@ class Session:
         self._restart_done = asyncio.Event()
         self._restart_done.set()
 
+        self._skew_breaches = 0
+        self._msg_id_floor = 0
+
         self.is_started = asyncio.Event()
         self.instant_stop = False
 
+        # Lifecycle bookkeeping for ``_wait_started``: an invoke that arrives
+        # while a (re)start is in flight waits for it instead of writing into
+        # a dead socket, and re-raises the real start error when it fails.
+        self._start_exc = None
+        self._start_active = False
+        self._start_completed = asyncio.Event()
+        self._start_completed.set()
+        self._closed = False
+
+        self.last_packet_received = 0.0
+        self.last_used = time.monotonic()
+
+    @property
+    def is_restarting(self) -> bool:
+        return self._restart_lock.locked() or self._start_active
+
     async def start(self) -> None:
-        if self.instant_stop:
+        if self._closed or self.instant_stop:
             return
 
         self.instant_stop = False  # reset
+        self._start_exc = None
+        self._start_active = True
+        self._start_completed.clear()
 
         attempts = 0
 
-        while True:
-            attempts += 1
-            self.connection = self.client.connection_factory(
-                self.dc_id,
-                self.test_mode,
-                self.client.ipv6,
-                self.client.proxy,
-                self.is_media,
-                mode=getattr(self.client, "connection_mode", 1),
-            )
+        try:
+            while True:
+                attempts += 1
 
-            try:
-                await self.connection.connect()
+                if self._closed:
+                    return
 
-                self.network_task = self.client.loop.create_task(self.network_worker())
+                connect_kwargs = {
+                    "mode": getattr(self.client, "connection_mode", 1),
+                    "crypto_executor": pyrogram.crypto_executor,
+                    "loop": self.client.loop,
+                }
+                if self.server_address is not None and self.port is not None:
+                    connect_kwargs["server_address"] = self.server_address
+                    connect_kwargs["port"] = self.port
 
-                await self.send(
-                    raw.functions.Ping(ping_id=0), timeout=self.START_TIMEOUT
+                self.connection = self.client.connection_factory(
+                    self.dc_id,
+                    self.test_mode,
+                    self.client.ipv6,
+                    self.client.proxy,
+                    self.is_media,
+                    **connect_kwargs,
                 )
 
-                if not self.is_cdn:
+                try:
+                    await self.connection.connect()
+
+                    self.network_task = self.client.loop.create_task(
+                        self.network_worker()
+                    )
+
                     await self.send(
-                        raw.functions.InvokeWithLayer(
-                            layer=layer,
-                            query=raw.functions.InitConnection(
-                                api_id=await self.client.storage.api_id(),
-                                app_version=self.client.app_version,
-                                device_model=self.client.device_model,
-                                system_version=self.client.system_version,
-                                system_lang_code=self.client.lang_code,
-                                lang_code=self.client.lang_code,
-                                lang_pack="",  # "langPacks are for official apps only"
-                                query=raw.functions.help.GetConfig(),
-                                proxy=raw.types.InputClientProxy(
-                                    address=self.client._un_docu_gnihts[0],
-                                    port=self.client._un_docu_gnihts[1],
-                                )
-                                if len(self.client._un_docu_gnihts) == 3
-                                else None,
-                                params=self.client._un_docu_gnihts[2]
-                                if len(self.client._un_docu_gnihts) == 3
-                                else (self.client.init_params or None),
+                        raw.functions.Ping(ping_id=0), timeout=self.START_TIMEOUT
+                    )
+
+                    if not self.is_cdn:
+                        await self.send(
+                            raw.functions.InvokeWithLayer(
+                                layer=layer,
+                                query=raw.functions.InitConnection(
+                                    api_id=await self.client.storage.api_id(),
+                                    app_version=self.client.app_version,
+                                    device_model=self.client.device_model,
+                                    system_version=self.client.system_version,
+                                    system_lang_code=self.client.lang_code,
+                                    lang_code=self.client.lang_code,
+                                    lang_pack="",  # "langPacks are for official apps only"
+                                    query=raw.functions.help.GetConfig(),
+                                    proxy=raw.types.InputClientProxy(
+                                        address=self.client._un_docu_gnihts[0],
+                                        port=self.client._un_docu_gnihts[1],
+                                    )
+                                    if len(self.client._un_docu_gnihts) == 3
+                                    else None,
+                                    params=self.client._un_docu_gnihts[2]
+                                    if len(self.client._un_docu_gnihts) == 3
+                                    else (self.client.init_params or None),
+                                ),
                             ),
-                        ),
-                        timeout=self.START_TIMEOUT,
+                            timeout=self.START_TIMEOUT,
+                        )
+
+                    self.ping_task = self.client.loop.create_task(self.ping_worker())
+
+                    log.info(f"Session initialized: Layer {layer}")
+                    log.info(
+                        f"Device: {self.client.device_model} - {self.client.app_version}"
+                    )
+                    log.info(
+                        f"System: {self.client.system_version} ({self.client.lang_code.upper()})"
                     )
 
-                self.ping_task = self.client.loop.create_task(self.ping_worker())
-
-                log.info(f"Session initialized: Layer {layer}")
-                log.info(
-                    f"Device: {self.client.device_model} - {self.client.app_version}"
-                )
-                log.info(
-                    f"System: {self.client.system_version} ({self.client.lang_code.upper()})"
-                )
-
-            except AuthKeyDuplicated:
-                await self.stop()
-                raise
-            except (OSError, TimeoutError, RPCError):
-                await self.stop()
-                if attempts >= self.MAX_RETRIES:
-                    log.warning(
-                        "Session start failed after %d attempts, giving up",
-                        attempts,
-                    )
+                except AuthKeyDuplicated as e:
+                    self._start_exc = e
+                    await self._stop()
                     raise
-                backoff = min(2 ** (attempts - 1), 30)
-                log.debug(
-                    "Session start attempt %d/%d failed, retrying in %ds",
-                    attempts,
-                    self.MAX_RETRIES,
-                    backoff,
-                )
-                await asyncio.sleep(backoff)
-            except Exception:
-                await self.stop()
-                raise
-            else:
-                break
+                except (OSError, TimeoutError, RPCError) as e:
+                    await self._stop()
+                    if attempts >= self.MAX_RETRIES:
+                        self._start_exc = e
+                        log.warning(
+                            "Session start failed after %d attempts, giving up",
+                            attempts,
+                        )
+                        raise
+                    backoff = min(2 ** (attempts - 1), 30)
+                    log.debug(
+                        "Session start attempt %d/%d failed, retrying in %ds",
+                        attempts,
+                        self.MAX_RETRIES,
+                        backoff,
+                    )
+                    await asyncio.sleep(backoff)
+                except Exception as e:
+                    self._start_exc = e
+                    await self._stop()
+                    raise
+                else:
+                    break
 
-        self.is_started.set()
+            if self._closed:
+                await self._stop()
+                return
 
-        log.info("Session started")
+            self.is_started.set()
+
+            log.info("Session started")
+        finally:
+            self._start_active = False
+            self._start_completed.set()
 
         if not self.is_media and callable(
             getattr(self.client, "connect_handler", None)
@@ -242,26 +358,50 @@ class Session:
         # so the flag is accepted and ignored.
         del restart
 
+        self._closed = True
+
+        await self._stop()
+
+    async def _stop(self) -> None:
+        """Tear down the connection without marking the session closed.
+
+        ``restart()`` goes through here so a restarted session stays usable;
+        only the public ``stop()`` seals the session for good.
+        """
         self.is_started.clear()
 
         self.stored_msg_ids.clear()
+        self._msg_id_floor = 0
 
         self.ping_task_event.set()
 
         if self.ping_task is not None:
-            await self.ping_task
+            try:
+                await self.ping_task
+            except (Exception, asyncio.CancelledError):
+                pass
 
         self.ping_task_event.clear()
 
-        await self.connection.close()
+        if self.network_task and self.network_task is not asyncio.current_task():
+            self.network_task.cancel()
+            try:
+                await self.network_task
+            except (Exception, asyncio.CancelledError):
+                pass
 
-        if self.network_task:
-            await self.network_task
+        for task in list(self._packet_tasks):
+            task.cancel()
+        if self._packet_tasks:
+            await asyncio.gather(*self._packet_tasks, return_exceptions=True)
+            self._packet_tasks.clear()
+
+        if self.connection:
+            await self.connection.close()
 
         # Wake every in-flight request so it re-checks state (and retries via
         # invoke) instead of hanging until its own timeout.
-        for i in self.results.values():
-            i.event.set()
+        self._fail_pending()
 
         if not self.is_media and callable(self.client.disconnect_handler):
             try:
@@ -271,11 +411,22 @@ class Session:
 
         log.info("Session stopped")
 
+    def _fail_pending(self, value=ConnectionLost) -> None:
+        for result in self.results.values():
+            if result.value is None:
+                result.value = value
+            result.event.set()
+
     async def restart(self, stop: bool | None = None, **kwargs) -> None:
         # Coordinated restart: the first caller performs the restart; any other
         # caller that arrives while it's running simply waits for it to finish
         # rather than kicking off a competing restart or timing out on a lock.
         # *stop* accepted for pyroblack <= 2.7.2 call sites (ignored).
+        del stop, kwargs
+
+        if self._closed:
+            return
+
         if self._restart_lock.locked():
             await self._restart_done.wait()
             return
@@ -283,29 +434,56 @@ class Session:
         async with self._restart_lock:
             self._restart_done.clear()
             try:
-                await self.stop()
+                await self._stop()
+
+                if self._closed:
+                    return
+
                 if getattr(self.client.storage, "conn", True) is None:
                     await self.client.storage.open()
                 await self.start()
             finally:
                 self._restart_done.set()
 
+    async def _handle_packet_wrapper(self, packet) -> None:
+        task = asyncio.current_task()
+        self._packet_tasks.add(task)
+        try:
+            await self.handle_packet(packet)
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            log.exception("Error handling packet")
+        finally:
+            self._packet_tasks.discard(task)
+
     async def handle_packet(self, packet) -> None:
         try:
             # Split the work across the executor boundary (ported from wzgram):
             # the crypto half (auth_key_id / msg_key / session_id verification +
             # AES-IGE) runs in the crypto executor with the GIL released, while
-            # the TL deserialization runs back here on the event loop. Keeping
-            # object construction off the crypto thread is the second half of the
-            # throughput win — the crypto threads only do crypto.
-            decrypted = await self.client.loop.run_in_executor(
-                pyrogram.crypto_executor,
-                mtproto.decrypt,
-                packet,
-                self.session_id,
-                self.auth_key,
-                self.auth_key_id,
-            )
+            # the TL deserialization runs back here on the event loop. Small
+            # packets stay inline when the native codec is loaded — a thread
+            # hand-off costs ~100us flat, more than decrypting them does.
+            if (
+                len(packet) <= Session.INLINE_CRYPTO_MAX
+                and mtproto.HAS_NATIVE_MTPROTO
+            ):
+                decrypted = mtproto.decrypt(
+                    packet,
+                    self.session_id,
+                    self.auth_key,
+                    self.auth_key_id,
+                )
+            else:
+                decrypted = await self.client.loop.run_in_executor(
+                    pyrogram.crypto_executor,
+                    mtproto.decrypt,
+                    packet,
+                    self.session_id,
+                    self.auth_key,
+                    self.auth_key_id,
+                )
 
             data = mtproto.parse(*decrypted)
         except SecurityCheckMismatch:
@@ -313,6 +491,8 @@ class Session:
         except ValueError as e:
             log.warning("Ignoring unknown constructor from server: %s", e)
             return
+
+        self.last_packet_received = time.monotonic()
 
         messages = data.body.messages if isinstance(data.body, MsgContainer) else [data]
 
@@ -322,46 +502,89 @@ class Session:
         log.debug(data)
 
         for msg in messages:
-            # if msg.seq_no == 0:
-            #     MsgId.set_server_time(msg.msg_id / (2 ** 32))
-
             if msg.seq_no % 2 != 0:
-                if msg.msg_id in self.pending_acks:
-                    continue
-                self.pending_acks.add(msg.msg_id)
+                async with self._handler_lock:
+                    if msg.msg_id not in self.pending_acks:
+                        self.pending_acks.add(msg.msg_id)
 
-            try:
+            is_bad_notification = isinstance(
+                msg.body,
+                (raw.types.BadMsgNotification, raw.types.BadServerSalt),
+            )
+
+            # The server just told us the salt — adopt it immediately so the
+            # next send doesn't have to fail first to learn it (wzgram).
+            if isinstance(msg.body, raw.types.BadServerSalt):
+                self.salt = msg.body.new_server_salt
+
+            rejected = is_bad_notification and msg.body.error_code in (16, 17)
+
+            async with self._handler_lock:
+                # Codes 16/17 mean our msg_id stream drifted off the server's
+                # clock: slide onto its timeline (and reset the monotonic floor
+                # if our ids were rejected outright).
+                if rejected or not self.stored_msg_ids:
+                    MsgId.sync(msg.msg_id, rejected)
+
                 if len(self.stored_msg_ids) > Session.STORED_MSG_IDS_MAX_SIZE:
-                    del self.stored_msg_ids[: Session.STORED_MSG_IDS_MAX_SIZE // 2]
+                    cut = Session.STORED_MSG_IDS_MAX_SIZE // 2
+                    self._msg_id_floor = self.stored_msg_ids[cut - 1]
+                    del self.stored_msg_ids[:cut]
+
+                replayed = None
+                skew = None
 
                 if self.stored_msg_ids:
-                    if msg.msg_id < self.stored_msg_ids[0]:
-                        msg_0 = "The msg_id is lower than all the stored values"
-                        raise SecurityCheckMismatch(msg_0)
+                    if msg.msg_id <= self._msg_id_floor:
+                        replayed = "The msg_id is below the replay window"
+                    else:
+                        index = bisect.bisect_left(self.stored_msg_ids, msg.msg_id)
 
-                    if msg.msg_id in self.stored_msg_ids:
-                        msg_0 = "The msg_id is equal to any of the stored values"
-                        raise SecurityCheckMismatch(msg_0)
+                        if (
+                            index < len(self.stored_msg_ids)
+                            and self.stored_msg_ids[index] == msg.msg_id
+                        ):
+                            replayed = (
+                                "The msg_id is equal to any of the stored values"
+                            )
 
-                    time_diff = (msg.msg_id - MsgId()) / 2**32
+                    if replayed is None and not is_bad_notification:
+                        time_diff = (msg.msg_id >> 32) - MsgId.now()
 
-                    if time_diff > 30:
-                        msg_0 = (
-                            "The msg_id belongs to over 30 seconds in the future. "
-                            "Most likely the client time has to be synchronized."
+                        if (
+                            time_diff > Session.MAX_SKEW_AHEAD
+                            or time_diff < -Session.MAX_SKEW_BEHIND
+                        ):
+                            skew = time_diff
+
+                if replayed is not None:
+                    log.debug("Discarding message: %s", replayed)
+                    continue
+
+                if skew is not None:
+                    self._skew_breaches += 1
+
+                    log.debug(
+                        "Discarding message %ss out of step (%s/%s)",
+                        int(skew),
+                        self._skew_breaches,
+                        Session.MAX_SKEW_BREACHES,
+                    )
+
+                    if self._skew_breaches >= Session.MAX_SKEW_BREACHES:
+                        self._skew_breaches = 0
+                        MsgId.sync(msg.msg_id)
+
+                        log.warning(
+                            "Client clock is %ss out of step with the server; "
+                            "time offset resynchronised to %.1fs",
+                            int(skew),
+                            MsgId.time_offset,
                         )
-                        raise SecurityCheckMismatch(msg_0)
 
-                    if time_diff < -300:
-                        msg_0 = (
-                            "The msg_id belongs to over 300 seconds in the past. "
-                            "Most likely the client time has to be synchronized."
-                        )
-                        raise SecurityCheckMismatch(msg_0)
-            except SecurityCheckMismatch as e:
-                log.info("Discarding packet: %s", e)
-                return
-            else:
+                    continue
+
+                self._skew_breaches = 0
                 bisect.insort(self.stored_msg_ids, msg.msg_id)
 
             if isinstance(
@@ -371,13 +594,12 @@ class Session:
                 continue
 
             if isinstance(msg.body, raw.types.NewSessionCreated):
+                self.salt = msg.body.server_salt
                 continue
 
             msg_id = None
 
-            if isinstance(
-                msg.body, (raw.types.BadMsgNotification, raw.types.BadServerSalt)
-            ):
+            if is_bad_notification:
                 msg_id = msg.body.bad_msg_id
             elif isinstance(msg.body, (FutureSalts, raw.types.RpcResult)):
                 msg_id = msg.body.req_msg_id
@@ -390,17 +612,18 @@ class Session:
                 self.results[msg_id].value = getattr(msg.body, "result", msg.body)
                 self.results[msg_id].event.set()
 
+        ack_ids = None
         if len(self.pending_acks) >= self.ACKS_THRESHOLD:
-            log.debug(f"Send {len(self.pending_acks)} acks")
+            ack_ids = list(self.pending_acks)
+            self.pending_acks.clear()
+
+        if ack_ids:
+            log.debug(f"Send {len(ack_ids)} acks")
 
             try:
-                await self.send(
-                    raw.types.MsgsAck(msg_ids=list(self.pending_acks)), False
-                )
+                await self.send(raw.types.MsgsAck(msg_ids=ack_ids), False)
             except (OSError, TimeoutError):
                 pass
-            else:
-                self.pending_acks.clear()
 
     async def ping_worker(self) -> None:
         log.info("PingTask started")
@@ -422,7 +645,26 @@ class Session:
                     False,
                 )
 
+                # handle_packet only flushes once ACKS_THRESHOLD of them pile
+                # up, so a link that goes quiet below that mark leaves them
+                # owed — and the server keeps re-delivering the updates they
+                # belong to for as long as the client runs.
+                await self.flush_acks()
+
         log.info("PingTask stopped")
+
+    async def flush_acks(self) -> None:
+        """Send whatever acks are owed, however few."""
+        async with self._handler_lock:
+            if not self.pending_acks:
+                return
+
+            ack_ids = list(self.pending_acks)
+            self.pending_acks.clear()
+
+        log.debug("Sending %s acks", len(ack_ids))
+
+        await self.send(raw.types.MsgsAck(msg_ids=ack_ids), False)
 
     async def recv_worker(self):
         """Alias of :meth:`network_worker` (pyroblack <= 2.7.2 name)."""
@@ -434,9 +676,19 @@ class Session:
         while True:
             try:
                 packet = await self.connection.recv()
-            except Exception:
-                if self.instant_stop:
+            except TimeoutError:
+                # Idle socket at a packet boundary: quiet link, keep reading.
+                log.debug("Socket read timed out, continuing")
+                continue
+            except Exception as e:
+                if self.instant_stop or self._closed:
                     break
+
+                # Wake in-flight sends fast so they retry on the restarted
+                # session instead of waiting out their own timeouts.
+                self._fail_pending(
+                    ConnectionResetError(str(e) or type(e).__name__)
+                )
 
                 if self.is_started.is_set():
                     self.client.loop.create_task(self.restart())
@@ -445,9 +697,20 @@ class Session:
 
             if packet is None or len(packet) == 4:
                 if packet:
-                    log.warning(f'Server sent "{Int.read(BytesIO(packet))}"')
+                    reason = self.TRANSPORT_ERRORS.get(
+                        -int.from_bytes(packet, "little", signed=True),
+                        "unknown error",
+                    )
+                    log.warning(f"Server sent transport error: {reason}")
+                    self._fail_pending(
+                        ConnectionResetError(f"Transport error: {reason}")
+                    )
+                else:
+                    self._fail_pending(
+                        ConnectionResetError("Connection closed by the server")
+                    )
 
-                if self.instant_stop:
+                if self.instant_stop or self._closed:
                     break
 
                 if self.is_started.is_set():
@@ -455,7 +718,17 @@ class Session:
 
                 break
 
-            self.client.loop.create_task(self.handle_packet(packet))
+            if self.instant_stop or self._closed:
+                continue
+
+            await self._packet_semaphore.acquire()
+
+            if self.instant_stop or self._closed:
+                self._packet_semaphore.release()
+                break
+
+            task = self.client.loop.create_task(self._handle_packet_wrapper(packet))
+            task.add_done_callback(lambda _t: self._packet_semaphore.release())
 
         log.info("NetworkTask stopped")
 
@@ -466,7 +739,20 @@ class Session:
         timeout: float = WAIT_TIMEOUT,
         retry: int = 0,
     ):
-        message = self.msg_factory(data)
+        if (
+            self.connection is None
+            or self.connection.protocol is None
+            or not self.connection.protocol.is_connected
+        ):
+            raise OSError("Connection is not established")
+
+        serialized = _serialize_file_part(data)
+        if serialized is None:
+            serialized = data.write()
+
+        # The precomputed length keeps msg_factory from serializing the body a
+        # second time through ``len(body)``.
+        message = self.msg_factory(data, len(serialized))
         msg_id = message.msg_id
 
         if wait_response:
@@ -477,62 +763,103 @@ class Session:
         log.debug("Sent:")
         log.debug(message)
 
-        payload = await self.client.loop.run_in_executor(
-            pyrogram.crypto_executor,
-            mtproto.pack,
-            message,
-            self.salt,
-            self.session_id,
-            self.auth_key,
-            self.auth_key_id,
-        )
+        delivered = False
 
         try:
-            await self.connection.send(payload)
-        except OSError:
-            self.results.pop(msg_id, None)
-            raise
+            if (
+                len(serialized) <= Session.INLINE_CRYPTO_MAX
+                and mtproto.HAS_NATIVE_MTPROTO
+            ):
+                payload = mtproto.pack_serialized(
+                    msg_id,
+                    message.seq_no,
+                    serialized,
+                    self.salt,
+                    self.session_id,
+                    self.auth_key,
+                    self.auth_key_id,
+                )
+            else:
+                payload = await self.client.loop.run_in_executor(
+                    pyrogram.crypto_executor,
+                    mtproto.pack_serialized,
+                    msg_id,
+                    message.seq_no,
+                    serialized,
+                    self.salt,
+                    self.session_id,
+                    self.auth_key,
+                    self.auth_key_id,
+                )
+
+            try:
+                # Bound the socket write itself: a wedged TCP buffer otherwise
+                # parks the worker until the kernel gives up — far past any
+                # request timeout the caller asked for.
+                await asyncio.wait_for(
+                    self.connection.send(payload),
+                    timeout=timeout or self.WAIT_TIMEOUT,
+                )
+            except asyncio.TimeoutError:
+                raise TimeoutError("Request send timed out")
+
+            delivered = True
+        finally:
+            if wait_response and not delivered:
+                self.results.pop(msg_id, None)
 
         if wait_response:
             try:
-                await asyncio.wait_for(self.results[msg_id].event.wait(), timeout)
-            except asyncio.TimeoutError:
-                pass
+                try:
+                    await asyncio.wait_for(self.results[msg_id].event.wait(), timeout)
+                except asyncio.TimeoutError:
+                    pass
             finally:
-                result = self.results.pop(msg_id).value
+                result = self.results.pop(msg_id, None)
+                result = result.value if result is not None else None
 
+            if result is ConnectionLost:
+                raise ConnectionResetError("Connection lost while awaiting a response")
+            if isinstance(result, BaseException):
+                raise ConnectionResetError(str(result))
             if result is None:
-                raise TimeoutError
+                raise TimeoutError("Request timed out")
             if isinstance(result, raw.types.RpcError):
                 if isinstance(data, Session.CUR_ALWD_INNR_QRYS):
                     data = data.query
 
                 RPCError.raise_it(result, type(data))
             elif isinstance(result, raw.types.BadMsgNotification):
-                # Clock skew / msg_id race: bump our local msg_id and retry once
-                # (ported from wzgram). Raising immediately used to abort healthy
-                # transfers on transient BadMsg.
+                # Clock skew / msg_id race. ``MsgId.sync`` already ran when the
+                # notification was received, so a retry carries a fresh,
+                # server-aligned id (wzgram). Raising immediately used to abort
+                # healthy transfers on transient BadMsg.
                 if retry > 1:
                     raise BadMsgNotification(result.error_code)
-                self._handle_bad_notification()
                 return await self.send(data, wait_response, timeout, retry + 1)
             elif isinstance(result, raw.types.BadServerSalt):
+                if retry > 3:
+                    raise BadMsgNotification(result.error_code)
                 self.salt = result.new_server_salt
-                return await self.send(data, wait_response, timeout)
+                return await self.send(data, wait_response, timeout, retry + 1)
             else:
                 return result
         return None
 
-    def _handle_bad_notification(self) -> None:
-        new_msg_id = MsgId()
-        if self.stored_msg_ids and self.stored_msg_ids[-1] >= new_msg_id:
-            new_msg_id = self.stored_msg_ids[-1] + 4
-            log.debug(
-                "Changing msg_id old=%s new=%s",
-                self.stored_msg_ids[-1],
-                new_msg_id,
-            )
-            self.stored_msg_ids[-1] = new_msg_id
+    async def _wait_started(self) -> None:
+        """Block until the session is usable, driving a restart if needed."""
+        if self._start_active:
+            await self._start_completed.wait()
+
+        if self._closed or self.instant_stop:
+            msg = "Session is stopped"
+            raise ConnectionError(msg)
+
+        if not self.is_started.is_set():
+            await self.restart()
+
+        if not self.is_started.is_set() and self._start_exc is not None:
+            raise self._start_exc
 
     async def invoke(
         self,
@@ -541,11 +868,35 @@ class Session:
         timeout: float = WAIT_TIMEOUT,
         sleep_threshold: float = SLEEP_THRESHOLD,
     ):
-        if self.instant_stop:
+        self.last_used = time.monotonic()
+
+        if self._invoke_semaphore is None:
+            return await self._invoke(query, retries, timeout, sleep_threshold)
+
+        async with self._invoke_semaphore:
+            return await self._invoke(query, retries, timeout, sleep_threshold)
+
+    async def _invoke(
+        self,
+        query: TLObject,
+        retries: int,
+        timeout: float,
+        sleep_threshold: float,
+    ):
+        if self.instant_stop or self._closed:
             msg = "Client was stopped"
             raise ConnectionError(msg)
 
-        sleep_threshold = max(sleep_threshold, self.client.sleep_threshold)
+        # sleep_threshold=0 is meaningful to media callers: every FloodWait
+        # must surface so the upload pacer can see it. All other thresholds
+        # still get raised to the client-wide floor.
+        if sleep_threshold != 0:
+            sleep_threshold = max(sleep_threshold, self.client.sleep_threshold)
+
+        flood_budget = sleep_threshold * Session.MAX_RETRIES
+        slept = 0.0
+        retries = max(1, retries)
+        attempt = 0
 
         if isinstance(query, Session.CUR_ALWD_INNR_QRYS):
             inner_query = query.query
@@ -555,14 +906,15 @@ class Session:
         query_name = ".".join(inner_query.QUALNAME.split(".")[1:])
 
         while retries > 0:
-            if self.instant_stop:
+            if self.instant_stop or self._closed:
                 msg = "Client was stopped"
                 raise ConnectionError(msg)
 
-            # Wait until the session is up. If a restart is in progress this
-            # blocks until it finishes rather than writing into a dead socket.
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(self.is_started.wait(), self.WAIT_TIMEOUT)
+            # Wait until the session is up; if a restart is in progress this
+            # rides it out (or drives one itself) rather than writing into a
+            # dead socket.
+            if not self.is_started.is_set():
+                await self._wait_started()
 
             try:
                 return await self.send(query, timeout=timeout)
@@ -571,6 +923,11 @@ class Session:
 
                 if amount > sleep_threshold >= 0:
                     raise
+
+                if sleep_threshold >= 0 and slept + amount > flood_budget:
+                    raise
+
+                slept += amount
 
                 log.warning(
                     f"[{self.client.name}] Waiting for {amount} seconds before continuing "
@@ -584,7 +941,7 @@ class Session:
                 InternalServerError,
                 ServiceUnavailable,
             ) as e:
-                if self.instant_stop:
+                if self.instant_stop or self._closed:
                     msg = "Client was stopped"
                     raise ConnectionError(msg)
 
@@ -610,6 +967,8 @@ class Session:
                             await self.client.invoke_err_handler(self.client, e)
                     raise
 
+                attempt += 1
+
                 (log.warning if retries < 2 else log.info)(
                     f'[{Session.MAX_RETRIES - retries}] Retrying "{query_name}" due to {str(e) or repr(e)}'
                 )
@@ -618,14 +977,20 @@ class Session:
                     with contextlib.suppress(Exception):
                         await self.client.invoke_err_handler(self.client, e)
 
-                # Rebuild the connection for genuine transport failures; for
-                # transient server errors just back off briefly. This is the
-                # crucial recovery path — a dead media socket is restarted here
-                # and the request retried on the fresh connection.
-                if isinstance(e, (OSError, TimeoutError)):
-                    await self.restart()
+                # Recovery by failure class (wzgram): a torn-down session is
+                # already restarting, so brief it; server errors and live-link
+                # timeouts get an exponential backoff; anything else means the
+                # connection itself is suspect — rebuild it.
+                if isinstance(e, ConnectionResetError):
+                    await asyncio.sleep(0.1)
+                elif isinstance(e, (InternalServerError, ServiceUnavailable)) or (
+                    isinstance(e, TimeoutError)
+                    and time.monotonic() - self.last_packet_received
+                    < self.WAIT_TIMEOUT
+                ):
+                    await asyncio.sleep(min(2 ** (attempt - 1), 30))
                 else:
-                    await asyncio.sleep(1)
+                    await self.restart()
 
         msg = "Exceeded maximum number of retries"
         raise TimeoutError(msg)

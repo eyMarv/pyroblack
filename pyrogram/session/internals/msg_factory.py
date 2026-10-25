@@ -34,10 +34,12 @@ class MsgFactory:
     def __init__(self) -> None:
         self.seq_no = SeqNo()
 
-    def __call__(self, body: TLObject) -> Message:
+    def __call__(self, body: TLObject, length: int | None = None) -> Message:
+        # *length* lets callers that already serialized the body (the upload
+        # fast path) skip the second write() that ``len(body)`` would trigger.
         return Message(
             body,
             MsgId(),
             self.seq_no(not isinstance(body, not_content_related)),
-            len(body),
+            len(body) if length is None else length,
         )

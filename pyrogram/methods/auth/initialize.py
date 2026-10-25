@@ -57,4 +57,11 @@ class Initialize:
 
         self.updates_watchdog_task = asyncio.create_task(self.updates_watchdog())
 
+        # Idle media sessions cost a socket apiece; the reaper retires pool
+        # members that have done no work for MEDIA_SESSION_IDLE_TIMEOUT.
+        if self.media_pool_reaper_task is None:
+            self.media_pool_reaper_task = asyncio.create_task(
+                self.media_pool_reaper()
+            )
+
         self.is_initialized = True

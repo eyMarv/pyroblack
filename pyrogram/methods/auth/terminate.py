@@ -52,6 +52,20 @@ class Terminate:
         await self.storage.save()
         await self.dispatcher.stop()
 
+        # Stop the reaper before tearing the pools down under it.
+        self.media_pool_reaper_event.set()
+
+        if self.media_pool_reaper_task is not None:
+            try:
+                await self.media_pool_reaper_task
+            except Exception:
+                pass
+
+            self.media_pool_reaper_task = None
+
+        self.media_pool_reaper_event.clear()
+        self._media_pool_demand.clear()
+
         for media_session in self.media_sessions.values():
             await media_session.stop()
 

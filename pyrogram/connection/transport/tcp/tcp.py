@@ -74,6 +74,12 @@ class TCP:
     ) -> None:
         self.socket = None
 
+        self.is_connected = False
+        # True while a packet was read only partway: an idle timeout there means
+        # stream desync (fatal), while an idle timeout at a packet boundary is
+        # just a quiet link (tolerated, the receive loop keeps reading).
+        self.mid_message = False
+
         self.reader = None  # type: Optional[asyncio.StreamReader]
         self.writer = None  # type: Optional[asyncio.StreamWriter]
 
@@ -142,6 +148,8 @@ class TCP:
 
         self.reader, self.writer = await asyncio.open_connection(sock=self.socket)
 
+        self.is_connected = True
+
         # Socket tuning (wzgram-compatible throughput stack):
         # - TCP_NODELAY: send full MTProto parts immediately (no Nagle delay)
         # - SO_KEEPALIVE: detect dead media sessions
@@ -160,6 +168,8 @@ class TCP:
             pass
 
     async def close(self) -> None:
+        self.is_connected = False
+
         try:
             if self.writer is not None:
                 self.writer.close()
@@ -173,29 +183,42 @@ class TCP:
 
     async def send(self, data: bytes) -> None:
         async with self.lock:
+            if not self.is_connected or self.writer is None:
+                raise OSError("Connection closed")
+
             try:
-                if self.writer is not None:
-                    self.writer.write(data)
-                    await self.writer.drain()
+                self.writer.write(data)
+                await self.writer.drain()
             except Exception as e:
                 log.info("Send exception: %s %s", type(e).__name__, e)
                 raise OSError(e)
 
     async def recv(self, length: int = 0):
-        data = b""
+        if length <= 0:
+            return b""
 
-        while len(data) < length:
+        chunks = []
+        received = 0
+
+        while received < length:
             try:
                 chunk = await asyncio.wait_for(
-                    self.reader.read(length - len(data)),
+                    self.reader.read(length - received),
                     TCP.TIMEOUT,
                 )
-            except (OSError, asyncio.TimeoutError):
-                return None
-            else:
-                if chunk:
-                    data += chunk
-                else:
-                    return None
+            except asyncio.TimeoutError:
+                if received or self.mid_message:
+                    raise OSError("Connection desynchronised mid-message")
 
-        return data
+                raise TimeoutError("Socket read timed out")
+            except OSError:
+                return None
+
+            if not chunk:
+                return None
+
+            chunks.append(chunk)
+            received += len(chunk)
+            self.mid_message = True
+
+        return chunks[0] if len(chunks) == 1 else b"".join(chunks)

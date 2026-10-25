@@ -73,7 +73,12 @@ from .file_id import FileId, FileType, ThumbnailSource
 from .mime_types import mime_types
 from .parser import Parser
 from .session.internals import MsgId
-from .streaming import get_download_budget
+from .streaming import (
+    ReadAhead,
+    RequestGate,
+    get_download_budget,
+    transfer_budget,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -291,6 +296,23 @@ class Client(Methods):
     DOWNLOAD_POOL_SIZE = 8
     MAX_CACHE_SIZE = 10000
 
+    # Media-session pool ceiling shared by concurrent uploads on one DC
+    # (wzgram parity). Each pool session drives a dedicated TCP connection —
+    # connection count is what lifts upload throughput past per-link shaping.
+    MEDIA_POOL_CAP = 16
+
+    # Idle pooled media sessions are reaped after this many seconds without
+    # use (uploads recreate them on demand). Keeps a quiet client from holding
+    # a dozen sockets open forever.
+    MEDIA_SESSION_IDLE_TIMEOUT = int(
+        os.environ.get("PYROBLACK_MEDIA_SESSION_IDLE_TIMEOUT", 300)
+    )
+    MEDIA_SESSION_REAP_INTERVAL = 60
+
+    # Client-wide cap on queued-but-unsent upload parts (512 KiB each →
+    # 64 slots ≈ 32 MiB max in flight across all concurrent uploads).
+    MAX_READ_AHEAD_CHUNKS = int(os.environ.get("PYROBLACK_MAX_READ_AHEAD", 64))
+
     # pyroblack <= 2.7.6 named these MAX_MESSAGE_CACHE_SIZE / MAX_DOWNLOAD_WORKERS
     # and applications read them to size their own pools. Kept as aliases of the
     # current names so those reads still resolve.
@@ -445,6 +467,14 @@ class Client(Methods):
         # storms, no repeated InitConnection timeouts.
         self.media_session_pools: dict[int, list] = {}
         self._media_sessions_locks: dict[int, asyncio.Lock] = {}
+        # Aggregate pool demand across concurrent uploads (wzgram model): two
+        # overlapping uploads each asking for N sessions grow the shared pool
+        # to min(demand, MEDIA_POOL_CAP) once, instead of racing to build N
+        # apiece.
+        self._media_pool_demand: dict[int, int] = {}
+        # Bounds how many session handshakes run at once — a pool refill is a
+        # burst of TCP connects and swamping them self-induced timeouts.
+        self._session_creation_gate = asyncio.Semaphore(4)
 
         self.dispatcher = Dispatcher(self)
         self.rnd_id = MsgId
@@ -488,6 +518,10 @@ class Client(Methods):
         self.updates_watchdog_event = asyncio.Event()
         self.last_update_time = datetime.now()
 
+        # Idle-media-session reaper (wzgram parity).
+        self.media_pool_reaper_task = None
+        self.media_pool_reaper_event = asyncio.Event()
+
         self.loop = utils.get_event_loop()
 
     def __enter__(self):
@@ -519,6 +553,92 @@ class Client(Methods):
                 seconds=self.UPDATES_WATCHDOG_INTERVAL
             ):
                 await self.invoke(raw.functions.updates.GetState())
+
+    @property
+    def read_ahead_slots(self) -> asyncio.Semaphore:
+        # Shared per-loop budget bounding queued-but-unsent upload parts across
+        # every client on the loop (wzgram parity).
+        return transfer_budget(self.MAX_READ_AHEAD_CHUNKS)
+
+    async def media_pool_reaper(self) -> None:
+        """Close media sessions that have gone idle since their transfer ended."""
+        while True:
+            try:
+                await asyncio.wait_for(
+                    self.media_pool_reaper_event.wait(),
+                    self.MEDIA_SESSION_REAP_INTERVAL,
+                )
+            except asyncio.TimeoutError:
+                pass
+            else:
+                break
+
+            try:
+                await self.reap_media_sessions()
+            except Exception:
+                log.exception("Media session reaper failed")
+
+    async def reap_media_sessions(self, idle_timeout: int | None = None) -> int:
+        """Stop pooled and per-DC media sessions unused longer than *idle_timeout*.
+
+        The main session is never stopped. Sessions with requests still in
+        flight, or currently restarting, are kept regardless of age.
+        """
+        if idle_timeout is None:
+            idle_timeout = self.MEDIA_SESSION_IDLE_TIMEOUT
+
+        now = time.monotonic()
+        reaped = 0
+
+        for dc_id in list(self.media_session_pools):
+            lock = self._media_sessions_locks.setdefault(dc_id, asyncio.Lock())
+
+            async with lock:
+                pool = self.media_session_pools.get(dc_id) or []
+                keep = []
+
+                for session in pool:
+                    if (
+                        session.results
+                        or session.is_restarting
+                        or now - session.last_used < idle_timeout
+                    ):
+                        keep.append(session)
+                        continue
+
+                    try:
+                        await session.stop()
+                    except Exception:
+                        log.exception("Error stopping idle media session")
+
+                    reaped += 1
+
+                if keep:
+                    self.media_session_pools[dc_id] = keep
+                else:
+                    self.media_session_pools.pop(dc_id, None)
+
+        for dc_id, session in list(self.media_sessions.items()):
+            if (
+                session.results
+                or session.is_restarting
+                or now - session.last_used < idle_timeout
+            ):
+                continue
+
+            self.media_sessions.pop(dc_id, None)
+
+            try:
+                await session.stop()
+            except Exception:
+                log.exception("Error stopping idle media session")
+
+            reaped += 1
+
+        if reaped:
+            log.info("Reaped %d idle media session(s)", reaped)
+
+        return reaped
 
     async def authorize(self) -> User:
         if self.bot_token:
@@ -1308,6 +1428,57 @@ class Client(Methods):
             shutil.move(temp_file_path, file_path)
             return file_path
 
+    @staticmethod
+    def _file_location(file_id: FileId):
+        """Build the upload.GetFile location object for a decoded FileId.
+
+        Used per download lane — each lane's FileId carries that client's
+        own file_reference (references are per-session on Telegram's
+        side)."""
+        if file_id.file_type == FileType.CHAT_PHOTO:
+            if file_id.chat_id > 0:
+                peer = raw.types.InputPeerUser(
+                    user_id=file_id.chat_id,
+                    access_hash=file_id.chat_access_hash,
+                )
+            elif file_id.chat_access_hash == 0:
+                peer = raw.types.InputPeerChat(
+                    chat_id=-file_id.chat_id,
+                )
+            else:
+                peer = raw.types.InputPeerChannel(
+                    channel_id=utils.get_channel_id(file_id.chat_id),
+                    access_hash=file_id.chat_access_hash,
+                )
+            return raw.types.InputPeerPhotoFileLocation(
+                peer=peer,
+                photo_id=file_id.media_id,
+                big=file_id.thumbnail_source == ThumbnailSource.CHAT_PHOTO_BIG,
+            )
+        if file_id.file_type == FileType.PHOTO:
+            return raw.types.InputPhotoFileLocation(
+                id=file_id.media_id,
+                access_hash=file_id.access_hash,
+                file_reference=file_id.file_reference,
+                thumb_size=file_id.thumbnail_size,
+            )
+        return raw.types.InputDocumentFileLocation(
+            id=file_id.media_id,
+            access_hash=file_id.access_hash,
+            file_reference=file_id.file_reference,
+            thumb_size=file_id.thumbnail_size,
+        )
+
+    def _get_request_gate(self, dc_id: int, max_slots: int) -> RequestGate:
+        """Per-(client, DC) adaptive request limiter. Shared by every
+        download on this client so Telegram-side pressure is felt by the
+        whole account, not just one stream."""
+        gates = self.__dict__.setdefault("_request_gates", {})
+        gate = gates.get(dc_id)
+        if gate is None or gate.max_slots != max_slots:
+            gate = gates[dc_id] = RequestGate(max_slots)
+        return gate
+
     async def get_file(
         self,
         file_id: FileId,
@@ -1317,6 +1488,7 @@ class Client(Methods):
         progress: Callable | None = None,
         progress_args: tuple = (),
         chunk_size: int = 1024 * 1024,
+        aux_sources: list | None = None,
     ) -> AsyncGenerator[bytes, None] | None:
         if (
             chunk_size <= 0
@@ -1327,43 +1499,7 @@ class Client(Methods):
             raise ValueError(msg)
 
         async with self.get_file_semaphore:
-            file_type = file_id.file_type
-
-            if file_type == FileType.CHAT_PHOTO:
-                if file_id.chat_id > 0:
-                    peer = raw.types.InputPeerUser(
-                        user_id=file_id.chat_id,
-                        access_hash=file_id.chat_access_hash,
-                    )
-                elif file_id.chat_access_hash == 0:
-                    peer = raw.types.InputPeerChat(
-                        chat_id=-file_id.chat_id,
-                    )
-                else:
-                    peer = raw.types.InputPeerChannel(
-                        channel_id=utils.get_channel_id(file_id.chat_id),
-                        access_hash=file_id.chat_access_hash,
-                    )
-
-                location = raw.types.InputPeerPhotoFileLocation(
-                    peer=peer,
-                    photo_id=file_id.media_id,
-                    big=file_id.thumbnail_source == ThumbnailSource.CHAT_PHOTO_BIG,
-                )
-            elif file_type == FileType.PHOTO:
-                location = raw.types.InputPhotoFileLocation(
-                    id=file_id.media_id,
-                    access_hash=file_id.access_hash,
-                    file_reference=file_id.file_reference,
-                    thumb_size=file_id.thumbnail_size,
-                )
-            else:
-                location = raw.types.InputDocumentFileLocation(
-                    id=file_id.media_id,
-                    access_hash=file_id.access_hash,
-                    file_reference=file_id.file_reference,
-                    thumb_size=file_id.thumbnail_size,
-                )
+            location = self._file_location(file_id)
 
             current = 0
             total = abs(limit) or (1 << 31) - 1
@@ -1512,8 +1648,47 @@ class Client(Methods):
                         self.DOWNLOAD_POOL_SIZE,
                         math.ceil((file_size - offset_bytes) / chunk_size) or 1,
                     )
-                    pool = await self._get_media_session_pool(dc_id, n_parallel)
-                    n_sessions = len(pool)
+
+                    # Source lanes: (client, decoded FileId). Extra lanes
+                    # spread the GetFile load across bot accounts — each
+                    # lane's FileId carries *its own* file_reference
+                    # (references are per-session on Telegram's side, so
+                    # the caller resolves one per aux client upstream).
+                    lane_fids: list = [(self, file_id)]
+                    for aux_client, aux_fid in aux_sources or []:
+                        if aux_client is None or aux_client is self:
+                            continue
+                        try:
+                            if isinstance(aux_fid, str):
+                                aux_fid = FileId.decode(aux_fid)
+                            if (
+                                getattr(aux_fid, "file_unique_id", None)
+                                != getattr(file_id, "file_unique_id", None)
+                            ):
+                                msg = "file_unique_id mismatch"
+                                raise ValueError(msg)
+                            lane_fids.append((aux_client, aux_fid))
+                        except Exception as e:
+                            log.warning(
+                                "Skipping aux download lane "
+                                f"{getattr(aux_client, 'name', '?')}: {e}"
+                            )
+
+                    n_lanes = len(lane_fids)
+                    per_lane = max(1, math.ceil(n_parallel / n_lanes))
+                    lanes = []
+                    for lane_client, lane_fid in lane_fids:
+                        lanes.append(
+                            (
+                                lane_client._file_location(lane_fid),
+                                await lane_client._get_media_session_pool(
+                                    lane_fid.dc_id, per_lane
+                                ),
+                                lane_client._get_request_gate(
+                                    lane_fid.dc_id, per_lane
+                                ),
+                            )
+                        )
 
                     work = asyncio.Queue()
                     chunks_needed = min(
@@ -1526,32 +1701,51 @@ class Client(Methods):
                     received = {}
                     data_ready = asyncio.Event()
 
-                    async def _worker(s) -> None:
+                    async def _worker(i: int) -> None:
+                        lane_location, lane_pool, lane_gate = (
+                            lanes[i % n_lanes]
+                        )
+                        s = lane_pool[(i // n_lanes) % len(lane_pool)]
                         while True:
                             try:
                                 off = work.get_nowait()
                             except asyncio.QueueEmpty:
                                 return
 
-                            # Budget-gated fetch with FloodWait retry. Waits
-                            # longer than sleep_threshold surface here; the
-                            # reservation is released for the sleep so other
-                            # streams aren't starved by our rate-limit pause.
+                            # Budget-gated fetch with FloodWait retry. Uses
+                            # Session.send (not invoke) so every FloodWait —
+                            # not just ones over sleep_threshold — reaches the
+                            # lane's RequestGate, which halves its concurrency
+                            # and lets the account cool off. The reservation
+                            # is released for the sleep so other streams
+                            # aren't starved by our rate-limit pause.
                             chunk_data = None
                             budgeted = await _acq_chunk(off, chunk_size)
                             for attempt in range(5):
+                                await lane_gate.acquire()
                                 try:
-                                    rr = await s.invoke(
+                                    with contextlib.suppress(
+                                        asyncio.TimeoutError
+                                    ):
+                                        await asyncio.wait_for(
+                                            s.is_started.wait(), 10
+                                        )
+                                    t0 = time.monotonic()
+                                    rr = await s.send(
                                         raw.functions.upload.GetFile(
-                                            location=location,
+                                            location=lane_location,
                                             offset=off,
                                             limit=chunk_size,
                                         ),
-                                        sleep_threshold=30,
+                                        timeout=30,
                                     )
-                                    chunk_data = rr.bytes
-                                    break
+                                    if not isinstance(
+                                        rr, raw.types.upload.File
+                                    ):
+                                        msg = f"unexpected {type(rr).__name__}"
+                                        raise TypeError(msg)
                                 except (FloodWait, FloodPremiumWait) as e:
+                                    await lane_gate.release(flood=True)
                                     if budgeted:
                                         await _rel(chunk_size)
                                         budgeted = False
@@ -1568,10 +1762,19 @@ class Client(Methods):
                                         off, chunk_size
                                     )
                                 except Exception:
+                                    await lane_gate.release()
                                     if budgeted:
                                         await _rel(chunk_size)
                                         budgeted = False
                                     raise
+                                else:
+                                    await lane_gate.release(
+                                        pressure=(
+                                            time.monotonic() - t0 > 1.5
+                                        )
+                                    )
+                                    chunk_data = rr.bytes
+                                    break
 
                             received[off] = (chunk_data, budgeted)
                             data_ready.set()
@@ -1580,7 +1783,7 @@ class Client(Methods):
                                 return
 
                     tasks = [
-                        asyncio.ensure_future(_worker(pool[i % n_sessions]))
+                        asyncio.ensure_future(_worker(i))
                         for i in range(n_parallel)
                     ]
 
@@ -1732,6 +1935,7 @@ class Client(Methods):
         limit: int = 0,
         file_size: int = 0,
         chunk_size: int = 1024 * 1024,
+        aux_sources: list | None = None,
     ) -> AsyncGenerator[bytes, None]:
         """Stream a file over an exact byte range.
 
@@ -1758,6 +1962,12 @@ class Client(Methods):
             chunk_size (``int``, *optional*):
                 Size of each internal request in bytes. Must be a multiple
                 of 4096 and at most 1 MiB. Defaults to 1 MiB.
+
+            aux_sources (``list``, *optional*):
+                Extra ``(Client, file_id)`` lanes for the same file — the
+                caller resolves one file reference *per client* upstream.
+                Parallel fetch workers spread across all lanes, so one
+                bot account doesn't absorb the whole request rate.
 
         Yields
         ------
@@ -1791,6 +2001,7 @@ class Client(Methods):
             limit=n_chunks,
             offset=base // chunk_size,
             chunk_size=chunk_size,
+            aux_sources=aux_sources,
         ):
             view = memoryview(chunk)
             if first_cut:
@@ -1815,13 +2026,74 @@ class Client(Methods):
     def guess_extension(self, mime_type: str) -> str | None:
         return self.mimetypes.guess_extension(mime_type)
 
-    async def _make_media_session(self, dc_id: int) -> Session:
-        """Create and fully initialize a media session for a given DC."""
-        auth_key = (
-            await self.storage.auth_key()
-            if dc_id == await self.storage.dc_id()
-            else await Auth(self, dc_id, await self.storage.test_mode()).create()
+    async def _media_pool_auth_key(self, dc_id: int) -> bytes:
+        """Return an already-authorized auth key for media sessions on ``dc_id``.
+
+        Home DC reuses the account key; foreign DCs reuse the key of the
+        authorized media session created once by ``inline_session.get_session``
+        (which performs the DH exchange plus ExportAuthorization/ImportAuthorization).
+        Every pooled connection then clones that key with a fresh session_id —
+        one handshake per DC, not one per pool slot.
+        """
+        if dc_id == await self.storage.dc_id():
+            return await self.storage.auth_key()
+
+        from pyrogram.methods.messages.inline_session import get_session
+
+        primary = await get_session(self, dc_id)
+        return primary.auth_key
+
+    @contextlib.asynccontextmanager
+    async def _media_pool(self, dc_id: int, n: int):
+        """Lease the shared media pool for ``dc_id``, sized by total demand.
+
+        Concurrent callers add their demand so the pool is built once to the
+        aggregate size (capped by ``MEDIA_POOL_CAP``) instead of being rebuilt
+        per transfer.
+        """
+        self._media_pool_demand[dc_id] = self._media_pool_demand.get(dc_id, 0) + n
+        task = asyncio.ensure_future(
+            self._get_media_session_pool(
+                dc_id, min(self._media_pool_demand[dc_id], self.MEDIA_POOL_CAP)
+            )
         )
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())
+
+        try:
+            yield task
+        finally:
+            remaining = self._media_pool_demand.get(dc_id, n) - n
+
+            if remaining > 0:
+                self._media_pool_demand[dc_id] = remaining
+            else:
+                self._media_pool_demand.pop(dc_id, None)
+
+    async def _make_media_session(
+        self,
+        dc_id: int,
+        auth_key: bytes | None = None,
+        server_address: str | None = None,
+        port: int | None = None,
+    ) -> Session:
+        """Create and fully initialize a media session for a given DC.
+
+        Passing ``auth_key`` clones an already-authorized key (fresh
+        ``session_id``, same credential) — the pool fast path. Without it, a
+        foreign DC gets a dedicated key via DH exchange followed by
+        ExportAuthorization/ImportAuthorization.
+        """
+        is_current_dc = dc_id == await self.storage.dc_id()
+        fresh_key = auth_key is None
+
+        if fresh_key:
+            auth_key = (
+                await self.storage.auth_key()
+                if is_current_dc
+                else await Auth(
+                    self, dc_id, await self.storage.test_mode()
+                ).create()
+            )
 
         session = Session(
             self,
@@ -1829,10 +2101,12 @@ class Client(Methods):
             auth_key,
             await self.storage.test_mode(),
             is_media=True,
+            server_address=server_address,
+            port=port,
         )
         await session.start()
 
-        if dc_id != await self.storage.dc_id():
+        if fresh_key and not is_current_dc:
             for _ in range(3):
                 exported_auth = await self.invoke(
                     raw.functions.auth.ExportAuthorization(dc_id=dc_id),
@@ -1857,16 +2131,63 @@ class Client(Methods):
     async def _get_media_session_pool(self, dc_id: int, n: int) -> list:
         """Return a pool of at least ``n`` live media sessions for ``dc_id``.
 
-        Sessions are created once and reused across uploads. Dead sessions
-        (dropped connections) are pruned and lazily replaced, so a reconnect
-        never rebuilds the whole pool or stalls other in-flight transfers.
+        Sessions are created once and reused across uploads. Dead sessions are
+        pruned and replaced; sessions mid-restart are kept (their reconnect is
+        already in flight). Missing sessions are created concurrently in small
+        batches under ``_session_creation_gate``, all sharing one authorized
+        auth key — this is what lets a 12-lane pool spin up in ~one handshake.
         """
         lock = self._media_sessions_locks.setdefault(dc_id, asyncio.Lock())
         async with lock:
-            pool = self.media_session_pools.get(dc_id, [])
-            pool = [s for s in pool if s.is_started.is_set()]
-            while len(pool) < n:
-                pool.append(await self._make_media_session(dc_id))
+            pool = []
+
+            for session in self.media_session_pools.get(dc_id, []):
+                if session.is_started.is_set() or session.is_restarting:
+                    session.last_used = time.monotonic()
+                    pool.append(session)
+                else:
+                    # Dropping it here puts it out of the reaper's reach; its
+                    # socket and tasks must still be torn down.
+                    stop_task = self.loop.create_task(session.stop())
+                    stop_task.add_done_callback(
+                        lambda t: t.cancelled() or t.exception()
+                    )
+
+            needed = n - len(pool)
+
+            if needed > 0:
+                auth_key = await self._media_pool_auth_key(dc_id)
+
+                while needed > 0:
+                    chunk = min(needed, 3)
+                    async with self._session_creation_gate:
+                        results = await asyncio.gather(
+                            *(
+                                self._make_media_session(dc_id, auth_key)
+                                for _ in range(chunk)
+                            ),
+                            return_exceptions=True,
+                        )
+
+                    failed = [r for r in results if isinstance(r, BaseException)]
+                    pool.extend(
+                        r for r in results if not isinstance(r, BaseException)
+                    )
+
+                    if failed:
+                        if not pool:
+                            raise failed[0]
+
+                        log.warning(
+                            "Media pool for DC %s is short by %d session(s): %s",
+                            dc_id,
+                            needed - (chunk - len(failed)),
+                            str(failed[0]) or type(failed[0]).__name__,
+                        )
+                        break
+
+                    needed -= chunk
+
             self.media_session_pools[dc_id] = pool
             return list(pool)
 

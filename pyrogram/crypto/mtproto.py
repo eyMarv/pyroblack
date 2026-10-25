@@ -36,7 +36,7 @@ from io import BytesIO
 from os import urandom
 
 from pyrogram.errors import SecurityCheckMismatch
-from pyrogram.raw.core import Long, Message
+from pyrogram.raw.core import Int, Long, Message
 
 from . import aes
 
@@ -56,6 +56,10 @@ except ImportError:
     _native = None
 
 _HAS_NATIVE_MTPROTO = _native is not None
+
+# Public alias: the session layer skips executor hand-offs for small payloads
+# only when the native path can actually absorb them inline.
+HAS_NATIVE_MTPROTO = _HAS_NATIVE_MTPROTO
 
 if _HAS_NATIVE_MTPROTO:
     log.info("Using native MTProto pack/unpack via TgCrypto-pyroblack")
@@ -127,6 +131,43 @@ def pack(
         return _pack_native(message, salt, session_id, auth_key, auth_key_id)
 
     return _pack_python(message, salt, session_id, auth_key, auth_key_id)
+
+
+def pack_serialized(
+    msg_id: int,
+    seq_no: int,
+    body: bytes,
+    salt: int,
+    session_id: bytes,
+    auth_key: bytes,
+    auth_key_id: bytes,
+) -> bytes:
+    """Pack a message whose body is already serialized.
+
+    Same wire result as :func:`pack`, but takes pre-serialized body bytes so
+    the hot path (``upload.saveFilePart``/``saveBigFilePart``) never runs the
+    generic TL writer twice — once for ``len(body)`` and again inside
+    ``Message.write()``.
+    """
+    if _HAS_NATIVE_MTPROTO:
+        return _native.pack_message(
+            msg_id,
+            seq_no,
+            body,
+            salt,
+            session_id,
+            auth_key,
+            auth_key_id,
+        )
+
+    data = Long(salt) + session_id + Long(msg_id) + Int(seq_no) + Int(len(body)) + body
+    padding = urandom(-(len(data) + 12) % 16 + 12)
+
+    # 88 = 88 + 0 (outgoing message)
+    msg_key = sha256(auth_key[88 : 88 + 32] + data + padding).digest()[8:24]
+    aes_key, aes_iv = kdf(auth_key, msg_key, True)
+
+    return auth_key_id + msg_key + aes.ige256_encrypt(data + padding, aes_key, aes_iv)
 
 
 def _decrypt_native(

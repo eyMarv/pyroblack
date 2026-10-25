@@ -60,6 +60,8 @@ class Connection:
         mode: int = 3,
         crypto_executor=None,
         loop: asyncio.AbstractEventLoop | None = None,
+        server_address: str | None = None,
+        port: int | None = None,
         **kwargs,
     ) -> None:
         self.dc_id = dc_id
@@ -67,7 +69,13 @@ class Connection:
         self.ipv6 = ipv6
         self.proxy = proxy
         self.media = media
-        self.address = DataCenter(dc_id, test_mode, ipv6, media)
+        # An explicit address pins this connection to a specific DC edge — the
+        # media-session pool uses it to clone its primary session's endpoint
+        # instead of re-resolving through the static DataCenter table.
+        if server_address and port:
+            self.address = (server_address, port)
+        else:
+            self.address = DataCenter(dc_id, test_mode, ipv6, media)
         self.mode = self.MODES.get(mode, TCPAbridged)
         self.crypto_executor = crypto_executor
         self.loop = loop
@@ -129,4 +137,11 @@ class Connection:
             raise OSError(e)
 
     async def recv(self) -> bytes | None:
+        # Each protocol.recv() call is a fresh packet boundary: a stall while a
+        # packet is half-read is a desync (fatal), a stall between packets is a
+        # quiet link (tolerated). The flag lives on the protocol because the
+        # framing subclass holds the actual read loop.
+        if self.protocol is not None:
+            self.protocol.mid_message = False
+
         return await self.protocol.recv()
