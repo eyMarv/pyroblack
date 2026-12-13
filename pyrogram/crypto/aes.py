@@ -22,12 +22,17 @@
 
 """AES primitives used by MTProto.
 
-Backend priority:
+Backend priority in ``auto`` mode:
 
 1. **tgcrypto** (``TgCrypto-pyroblack``) — GIL-releasing C extension with
    full MTProto pack/unpack. This is pyroblack's official speedup package
    (warpcrypto-equivalent API; no separate warpcrypto dependency needed).
 2. **pyaes** — pure Python fallback (slow; always works)
+
+Set ``PYROBLACK_CRYPTO_BACKEND`` to ``tgcrypto``, ``warpcrypto``, or
+``pyaes`` to make the choice explicit instead of using automatic fallback.
+WarpCrypto is opt-in rather than the ``auto`` default so deployments only use
+it after an explicit compatibility/benchmark decision.
 
 Install speedups with::
 
@@ -39,6 +44,7 @@ Install speedups with::
 from __future__ import annotations
 
 import logging
+import os
 
 log = logging.getLogger(__name__)
 
@@ -81,6 +87,44 @@ def _bind_tgcrypto():
 
     BACKEND = "tgcrypto"
     log.info("Using TgCrypto-pyroblack")
+    return ige256_encrypt, ige256_decrypt, ctr256_encrypt, ctr256_decrypt, xor
+
+
+def _bind_warpcrypto():
+    global BACKEND
+    import warpcrypto
+
+    def ige256_encrypt(data: bytes, key: bytes, iv: bytes) -> bytes:
+        return warpcrypto.ige256_encrypt(data, key, iv)
+
+    def ige256_decrypt(data: bytes, key: bytes, iv: bytes) -> bytes:
+        return warpcrypto.ige256_decrypt(data, key, iv)
+
+    def ctr256_encrypt(
+        data: bytes,
+        key: bytes,
+        iv: bytearray,
+        state: bytearray | None = None,
+    ) -> bytes:
+        return warpcrypto.ctr256_encrypt(data, key, iv, state or bytearray(1))
+
+    def ctr256_decrypt(
+        data: bytes,
+        key: bytes,
+        iv: bytearray,
+        state: bytearray | None = None,
+    ) -> bytes:
+        return warpcrypto.ctr256_decrypt(data, key, iv, state or bytearray(1))
+
+    def xor(a: bytes, b: bytes) -> bytes:
+        return int.to_bytes(
+            int.from_bytes(a, "big") ^ int.from_bytes(b, "big"),
+            len(a),
+            "big",
+        )
+
+    BACKEND = "warpcrypto"
+    log.info("Using WarpCrypto")
     return ige256_encrypt, ige256_decrypt, ctr256_encrypt, ctr256_decrypt, xor
 
 
@@ -172,19 +216,35 @@ def _bind_pyaes():
     return ige256_encrypt, ige256_decrypt, ctr256_encrypt, ctr256_decrypt, xor
 
 
-try:
-    (
-        ige256_encrypt,
-        ige256_decrypt,
-        ctr256_encrypt,
-        ctr256_decrypt,
-        xor,
-    ) = _bind_tgcrypto()
-except ImportError:
-    (
-        ige256_encrypt,
-        ige256_decrypt,
-        ctr256_encrypt,
-        ctr256_decrypt,
-        xor,
-    ) = _bind_pyaes()
+def _bind_requested_backend():
+    requested = os.environ.get("PYROBLACK_CRYPTO_BACKEND", "auto").strip().lower()
+
+    if requested in ("auto", ""):
+        try:
+            return _bind_tgcrypto()
+        except ImportError:
+            return _bind_pyaes()
+
+    if requested in ("tgcrypto", "native", "fast"):
+        return _bind_tgcrypto()
+
+    if requested in ("warpcrypto", "warp"):
+        return _bind_warpcrypto()
+
+    if requested in ("pyaes", "python", "pure-python"):
+        return _bind_pyaes()
+
+    msg = (
+        "PYROBLACK_CRYPTO_BACKEND must be one of auto, tgcrypto, warpcrypto, or pyaes; "
+        f"got {requested!r}"
+    )
+    raise ValueError(msg)
+
+
+(
+    ige256_encrypt,
+    ige256_decrypt,
+    ctr256_encrypt,
+    ctr256_decrypt,
+    xor,
+) = _bind_requested_backend()

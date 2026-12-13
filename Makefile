@@ -37,6 +37,24 @@ api:
 	cd compiler/api && ../../$(PYTHON) compiler.py
 	cd compiler/errors && ../../$(PYTHON) compiler.py
 
+api-preview:
+	cd compiler/api && PYROBLACK_EXPERIMENTAL_SCHEMA=1 ../../$(PYTHON) compiler.py
+	cd compiler/errors && ../../$(PYTHON) compiler.py
+
+verify-api:
+	@set -e; export SOURCE_DATE_EPOCH=0; tmp=$$(mktemp -d); trap "rm -rf $$tmp" EXIT; \
+	$(MAKE) api >/dev/null; \
+	find pyrogram/raw -type f -print0 | sort -z | xargs -0 sha256sum > $$tmp/stable.1; \
+	$(MAKE) api >/dev/null; \
+	find pyrogram/raw -type f -print0 | sort -z | xargs -0 sha256sum > $$tmp/stable.2; \
+	diff -u $$tmp/stable.1 $$tmp/stable.2; \
+	$(MAKE) api-preview >/dev/null; \
+	find pyrogram/raw -type f -print0 | sort -z | xargs -0 sha256sum > $$tmp/preview.1; \
+	$(MAKE) api-preview >/dev/null; \
+	find pyrogram/raw -type f -print0 | sort -z | xargs -0 sha256sum > $$tmp/preview.2; \
+	diff -u $$tmp/preview.1 $$tmp/preview.2; \
+	$(MAKE) api >/dev/null
+
 docs-live:
 	make clean-docs
 	make api

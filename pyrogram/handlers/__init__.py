@@ -51,6 +51,9 @@ from .shipping_query_handler import ShippingQueryHandler
 from .start_handler import StartHandler
 from .stop_handler import StopHandler
 from .story_handler import StoryHandler
+from .widget_query_handler import WidgetQueryHandler
+from .ton_wallet_state_handler import TonWalletStateHandler
+from .shared_widget_query_handler import SharedWidgetQueryHandler
 from .user_status_handler import UserStatusHandler
 
 # pyroblack <= 2.7.6 exported ``__all__`` from this package; restored so
@@ -87,5 +90,8 @@ __all__ = [
     "StartHandler",
     "StopHandler",
     "StoryHandler",
+    "WidgetQueryHandler",
+    "TonWalletStateHandler",
+    "SharedWidgetQueryHandler",
     "UserStatusHandler",
 ]

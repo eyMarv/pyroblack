@@ -51,6 +51,9 @@ from .on_shipping_query import OnShippingQuery
 from .on_start import OnStart
 from .on_stop import OnStop
 from .on_story import OnStory
+from .on_widget_query import OnWidgetQuery
+from .on_ton_wallet_state import OnTonWalletState
+from .on_shared_widget_query import OnSharedWidgetQuery
 from .on_user_status import OnUserStatus
 
 
@@ -85,6 +88,9 @@ class Decorators(
     OnConnect,
     OnChatBoost,
     OnGuestMessage,
+    OnWidgetQuery,
+    OnTonWalletState,
+    OnSharedWidgetQuery,
     OnError,
     # Alternative spellings used by kurigram / wzgram / DzGram. Listed last so a
     # pyroblack decorator always wins if the two ever collide.

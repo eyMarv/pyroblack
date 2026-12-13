@@ -1031,6 +1031,38 @@ class Message(Object, Update):
         business_connection_id: str | None = None,
         raw_reply_to_message: raw.base.Message = None,
     ):
+        if isinstance(message, raw.types.EphemeralMessage):
+            # Ephemeral messages use a parallel raw type with a receiver id.
+            # Reuse the complete regular-message parser instead of maintaining a
+            # second partial parser, then restore the ephemeral-only metadata.
+            ephemeral = message
+            message = raw.types.Message(
+                id=ephemeral.id,
+                from_id=ephemeral.from_id,
+                peer_id=ephemeral.peer_id,
+                date=ephemeral.date,
+                message=ephemeral.message,
+                out=ephemeral.out,
+                reply_to=ephemeral.reply_to,
+                media=ephemeral.media,
+                reply_markup=ephemeral.reply_markup,
+                entities=ephemeral.entities or [],
+            )
+            parsed = await Message._parse(
+                client,
+                message,
+                users,
+                chats,
+                is_scheduled=is_scheduled,
+                replies=replies,
+                business_connection_id=business_connection_id,
+                raw_reply_to_message=raw_reply_to_message,
+            )
+            parsed.is_ephemeral = True
+            parsed.receiver_id = ephemeral.receiver_id
+            parsed._raw = ephemeral
+            return parsed
+
         peer_id = utils.get_raw_peer_id(message.peer_id)
 
         if isinstance(message, raw.types.MessageEmpty):

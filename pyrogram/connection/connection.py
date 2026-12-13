@@ -60,6 +60,7 @@ class Connection:
         mode: int = 3,
         crypto_executor=None,
         loop: asyncio.AbstractEventLoop | None = None,
+        protocol_factory=None,
         server_address: str | None = None,
         port: int | None = None,
         **kwargs,
@@ -76,7 +77,17 @@ class Connection:
             self.address = (server_address, port)
         else:
             self.address = DataCenter(dc_id, test_mode, ipv6, media)
-        self.mode = self.MODES.get(mode, TCPAbridged)
+        self.mode = protocol_factory or self.MODES.get(mode, TCPAbridged)
+        if proxy and proxy.get("scheme", "").lower() in {"mtproxy", "web"}:
+            # A stock MTProxy expects obfuscated2 framing; the secret selects
+            # both the keys and whether padded-intermediate frames are required.
+            from .transport.tcp.tcp_mtproxy_abridged import mtproxy_uses_random_padding
+
+            self.mode = (
+                TCPMTProxyPaddedIntermediate
+                if mtproxy_uses_random_padding(proxy.get("secret", ""))
+                else TCPMTProxyAbridged
+            )
         self.crypto_executor = crypto_executor
         self.loop = loop
 
@@ -99,6 +110,8 @@ class Connection:
                 self.crypto_executor,
                 self.loop,
             )
+            shifted_dc_id = self.dc_id + (10000 if self.test_mode else 0)
+            self.protocol.dc_id = -shifted_dc_id if self.media else shifted_dc_id
 
             try:
                 log.info("Connecting...")

@@ -37,6 +37,7 @@ from .delete_direct_messages_chat_topic_history import (
 )
 from .delete_messages import DeleteMessages
 from .delete_poll_option import DeletePollOption
+from .delete_scheduled_messages import DeleteScheduledMessages
 from .download_media import DownloadMedia
 from .edit_cached_media import EditCachedMedia
 from .edit_inline_caption import EditInlineCaption
@@ -63,9 +64,12 @@ from .get_discussion_replies_count import GetDiscussionRepliesCount
 from .get_main_web_app import GetMainWebApp
 from .get_media_group import GetMediaGroup
 from .get_message_read_participants import GetMessageReadParticipants
+from .get_poll_results import GetPollResults
+from .get_poll_stats import GetPollStats
 from .get_messages import GetMessages
 from .get_scheduled_messages import GetScheduledMessages
 from .get_user_personal_chat_messages import GetUserPersonalChatMessages
+from .get_user_personal_chat_messages_count import GetUserPersonalChatMessagesCount
 from .get_web_app_link_url import GetWebAppLinkUrl
 from .get_web_app_url import GetWebAppUrl
 from .mark_checklist_tasks_as_done import MarkChecklistTasksAsDone
@@ -102,6 +106,7 @@ from .send_poll import SendPoll
 from .send_reaction import SendReaction
 from .send_rich_message import SendRichMessage
 from .send_rich_message_draft import SendRichMessageDraft
+from .send_scheduled_messages import SendScheduledMessages
 from .send_screenshot_notification import SendScreenshotNotification
 from .send_sticker import SendSticker
 from .send_venue import SendVenue
@@ -122,8 +127,22 @@ from .translate_text import TranslateText
 from .view_messages import ViewMessages
 from .vote_poll import VotePoll
 
+from .get_rich_message import GetRichMessage
+from .send_message_draft import SendMessageDraft
+from .summarize_text import SummarizeText
+from .edit_message_widget_data import EditMessageWidgetData
+from .edit_shared_widget_data import EditSharedWidgetData
+from .send_shared_widget import SendSharedWidget
+from .send_widget import SendWidget
 
 class Messages(
+    GetRichMessage,
+    SendMessageDraft,
+    SummarizeText,
+    EditMessageWidgetData,
+    EditSharedWidgetData,
+    SendSharedWidget,
+    SendWidget,
     AddChecklistTasks,
     CopyMediaGroup,
     CopyMessage,
@@ -151,6 +170,8 @@ class Messages(
     GetMediaGroup,
     GetMessageReadParticipants,
     GetMessages,
+    GetPollResults,
+    GetPollStats,
     GetScheduledMessages,
     ReadChatHistory,
     RetractVote,
@@ -201,6 +222,7 @@ class Messages(
     MarkChecklistTasksAsDone,
     AddPollOption,
     DeletePollOption,
+    DeleteScheduledMessages,
     ApproveSuggestedPost,
     DeclineSuggestedPost,
     AddToGifs,
@@ -217,9 +239,11 @@ class Messages(
     DeleteDirectMessagesChatTopicHistory,
     SetDirectMessagesChatTopicIsMarkedAsUnread,
     GetUserPersonalChatMessages,
+    GetUserPersonalChatMessagesCount,
     SendLivePhoto,
     SendRichMessage,
     SendRichMessageDraft,
+    SendScheduledMessages,
 ):
     pass
 

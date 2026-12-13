@@ -28,6 +28,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from pyrogram import raw
 
+MISSING = object()
+
 
 class Storage(ABC):
     """Abstract class for storage engines.
@@ -70,18 +72,21 @@ class Storage(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    async def update_peers(self, peers: list[tuple[int, int, str, str]]) -> None:
+    async def update_peers(
+        self, peers: list[tuple[int, int, str, list[str] | None, str]]
+    ) -> None:
         """Update the peers table with the provided information.
 
         Parameters
         ----------
-            peers (``list[tuple[int, int, str, str]]``):
+            peers (``list[tuple[int, int, str, list[str] | None, str]]``):
                 A list of tuples containing the
                 information of the peers to be updated. Each tuple must contain the following
                 information:
                 - ``int``: The peer id.
                 - ``int``: The peer access hash.
                 - ``str``: The peer type (user, chat or channel).
+                - ``list[str] | None``: The peer usernames (if any).
                 - ``str``: The peer phone number (if any).
 
         """
@@ -105,7 +110,7 @@ class Storage(ABC):
 
     @abstractmethod
     async def update_state(
-        self, update_state: tuple[int, int, int, int, int] = object
+        self, update_state: tuple[int, int, int, int, int] = MISSING
     ) -> tuple[int, int, int, int, int]:
         """Get or set the update state of the current session.
 
@@ -160,7 +165,7 @@ class Storage(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    async def dc_id(self, value: int = object) -> int:
+    async def dc_id(self, value: int = MISSING) -> int:
         """Get or set the DC ID of the current session.
 
         Parameters
@@ -172,7 +177,7 @@ class Storage(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    async def api_id(self, value: int = object) -> int:
+    async def api_id(self, value: int = MISSING) -> int:
         """Get or set the API ID of the current session.
 
         Parameters
@@ -184,7 +189,7 @@ class Storage(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    async def test_mode(self, value: bool = object) -> bool:
+    async def test_mode(self, value: bool = MISSING) -> bool:
         """Get or set the test mode of the current session.
 
         Parameters
@@ -196,7 +201,7 @@ class Storage(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    async def auth_key(self, value: bytes = object) -> bytes:
+    async def auth_key(self, value: bytes = MISSING) -> bytes:
         """Get or set the authorization key of the current session.
 
         Parameters
@@ -208,7 +213,7 @@ class Storage(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    async def date(self, value: int = object) -> int:
+    async def date(self, value: int = MISSING) -> int:
         """Get or set the date of the current session.
 
         Parameters
@@ -220,7 +225,7 @@ class Storage(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    async def user_id(self, value: int = object) -> int:
+    async def user_id(self, value: int = MISSING) -> int:
         """Get or set the user ID of the current session.
 
         Parameters
@@ -232,7 +237,7 @@ class Storage(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    async def is_bot(self, value: bool = object) -> bool:
+    async def is_bot(self, value: bool = MISSING) -> bool:
         """Get or set the bot flag of the current session.
 
         Parameters
@@ -242,6 +247,44 @@ class Storage(ABC):
 
         """
         raise NotImplementedError
+
+
+    async def load_session_string(self, session_string: str) -> None:
+        """Fill this storage from a PyroBlack/Pyrogram exported session string.
+
+        Both the current user-id64 format and the two historical integer-width
+        formats are accepted. Endpoint selection remains the client's normal
+        datacenter/config responsibility because these formats do not carry a
+        server address.
+        """
+        session_string = session_string.strip()
+        decoded = base64.urlsafe_b64decode(
+            session_string + "=" * (-len(session_string) % 4)
+        )
+
+        if len(session_string) == self.SESSION_STRING_SIZE:
+            dc_id, test_mode, auth_key, user_id, is_bot = struct.unpack(
+                self.OLD_SESSION_STRING_FORMAT, decoded
+            )
+            api_id = None
+        elif len(session_string) == self.SESSION_STRING_SIZE_64:
+            dc_id, test_mode, auth_key, user_id, is_bot = struct.unpack(
+                self.OLD_SESSION_STRING_FORMAT_64, decoded
+            )
+            api_id = None
+        else:
+            dc_id, api_id, test_mode, auth_key, user_id, is_bot = struct.unpack(
+                self.SESSION_STRING_FORMAT, decoded
+            )
+
+        await self.dc_id(dc_id)
+        if api_id is not None:
+            await self.api_id(api_id)
+        await self.test_mode(test_mode)
+        await self.auth_key(auth_key)
+        await self.user_id(user_id)
+        await self.is_bot(is_bot)
+        await self.date(0)
 
     async def export_session_string(self) -> str:
         """Exports the session string for the current session.

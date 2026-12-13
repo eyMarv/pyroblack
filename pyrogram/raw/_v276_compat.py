@@ -100,7 +100,7 @@ def install_raw_compat() -> None:
             setattr(raw_channels, short_name, alias)
         # Register under the legacy constructor hash so raw.objects[<old_id>]
         # resolves to the alias (v2.7.6 keyed objects by hash).
-        raw.objects.setdefault(legacy_id, f"pyrogram.raw.functions.channels.{short_name}")
+        raw.objects[legacy_id] = alias
 
 
 install_raw_compat()

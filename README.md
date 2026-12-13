@@ -41,14 +41,14 @@ asynchronous [MTProto API](https://eyMarv.github.io/pyroblack-docs/topics/mtprot
 framework. It enables you to easily interact with the main Telegram API through a user account (custom client) or a bot
 identity (bot API alternative) using Python.
 
-> **v2.8.0+**: Rebuilt on latest PyroTGFork base (Layer 227) for massive speed improvements — 3x faster than previous versions.
+> **v2.8.0+**: Rebuilt on a modern PyroTGFork base with a persistent media-session architecture, bounded transfer memory, and correctness-focused protocol hardening.
 
 ### Key Features
 
 - **Ready**: Install pyroblack with pip and start building your applications right away.
 - **Easy**: Makes the Telegram API simple and intuitive, while still allowing advanced usages.
 - **Elegant**: Low-level details are abstracted and re-presented in a more convenient way.
-- **Fast**: Boosted by PyroTGFork's optimized core and [TgCrypto](https://github.com/pyrogram/tgcrypto), a high-performance C cryptography library.
+- **Fast**: Uses persistent media sessions, bounded parallel transfers, and optional native cryptography rather than relying on fixed speed claims.
 - **Type-hinted**: Types and methods are all type-hinted, enabling excellent editor support.
 - **Async**: Fully asynchronous (also usable synchronously if wanted, for convenience).
 - **Powerful**: Full access to Telegram's API to execute any official client action and more.

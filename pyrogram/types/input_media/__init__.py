@@ -29,6 +29,7 @@ from .input_media_document import InputMediaDocument
 from .input_media_live_photo import InputMediaLivePhoto
 from .input_media_photo import InputMediaPhoto
 from .input_media_sticker import InputMediaSticker
+from .input_sticker import InputSticker
 from .input_media_video import InputMediaVideo
 from .input_phone_contact import InputPhoneContact
 from .link_preview_options import LinkPreviewOptions
@@ -43,6 +44,7 @@ __all__ = [
     "InputMediaLivePhoto",
     "InputMediaPhoto",
     "InputMediaSticker",
+    "InputSticker",
     "InputMediaVideo",
     "InputPhoneContact",
     "LinkPreviewOptions",

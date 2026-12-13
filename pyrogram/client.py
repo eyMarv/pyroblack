@@ -51,19 +51,27 @@ from pyrogram.errors import (
     BadRequest,
     CDNFileHashMismatch,
     ChannelInvalid,
+    DownloadWorkerError,
+    FileReferenceRefreshError,
+    FloodExhaustedError,
+    PartialDownloadError,
     ChannelPrivate,
     FloodPremiumWait,
     FloodWait,
+    FileReferenceExpired,
     PersistentTimestampInvalid,
     PersistentTimestampOutdated,
     SessionPasswordNeeded,
     VolumeLocNotFound,
 )
 from pyrogram.handlers.handler import Handler
+from pyrogram.media_pool import MediaPoolLease
 from pyrogram.methods import Methods
 from pyrogram.session import Auth, Session
 from pyrogram.storage import SQLiteStorage, Storage
+from pyrogram.transfers import DownloadTransfer
 from pyrogram.types import SentCode, TermsOfService, User
+from pyrogram.update_state import UpdateStateMachine
 from pyrogram.utils import MIN_MONOFORUM_CHANNEL_ID, ainput
 
 from .connection import Connection
@@ -72,7 +80,7 @@ from .dispatcher import Dispatcher
 from .file_id import FileId, FileType, ThumbnailSource
 from .mime_types import mime_types
 from .parser import Parser
-from .session.internals import MsgId
+from .session.internals import DataCenter, MsgId
 from .streaming import (
     ReadAhead,
     RequestGate,
@@ -134,6 +142,9 @@ class Client(Methods):
             The Proxy settings as dict.
             E.g.: *dict(scheme="socks5", hostname="11.22.33.44", port=1234, username="user", password="pass")*.
             The *username* and *password* can be omitted if the proxy doesn't require authorization.
+            Classic MTProxy is supported with *dict(scheme="mtproxy", hostname="11.22.33.44", port=443, secret="...")*;
+            secrets are accepted as hex/base64 and are never included in connection log lines. Plain,
+            ``dd`` random-padding, and ``ee`` fake-TLS secrets are supported. ``web`` selects the hosted WEB relay carrier with a plain or dd secret.
 
         test_mode (``bool``, *optional*):
             Enable or disable login to the test servers.
@@ -279,6 +290,10 @@ class Client(Methods):
     INVOICE_LINK_RE = re.compile(
         r"^(?:https?://)?(?:www\.)?(?:t(?:elegram)?\.(?:org|me|dog)/\$)([\w-]+)$"
     )
+    UPGRADED_GIFT_RE = re.compile(
+        r"^(?:https?://)?(?:www\.)?(?:t(?:elegram)?\.(?:org|me|dog)/(?:nft/|\+))([\w-]+)$"
+    )
+    SAVED_GIFT_RE = re.compile(r"^(-\d+)_(\d+)$")
     WORKERS = min(32, (os.cpu_count() or 0) + 4)  # os.cpu_count() can be None
     WORKDIR = PARENT_DIR
 
@@ -293,7 +308,9 @@ class Client(Methods):
     # flight). Per-stream ceiling ≈ POOL_SIZE x chunk_size / RTT:
     # 8 x 1 MiB @50ms ≈ 160 MiB/s, @80ms ≈ 100 MiB/s. Bounded globally
     # by the process download budget (streaming.py).
-    DOWNLOAD_POOL_SIZE = 8
+    DOWNLOAD_POOL_SIZE = int(
+        os.environ.get("PYROBLACK_DOWNLOAD_POOL_SIZE", 8)
+    )
     MAX_CACHE_SIZE = 10000
 
     # Media-session pool ceiling shared by concurrent uploads on one DC
@@ -483,6 +500,33 @@ class Client(Methods):
 
         self.save_file_semaphore = asyncio.Semaphore(self.max_concurrent_transmissions)
         self.get_file_semaphore = asyncio.Semaphore(self.max_concurrent_transmissions)
+        # One adaptive admission bucket per DC for the whole account. Concurrent
+        # uploads must collectively respect Telegram pressure instead of each
+        # running an independent pacer.
+        self._upload_pacers = {}
+        self._upload_telemetry = {
+            "queued_parts": 0,
+            "acked_parts": 0,
+            "flood_waits": 0,
+            "flood_wait_seconds": 0,
+            "queue_full_events": 0,
+            "active_workers": 0,
+        }
+        self._dc_options = []
+        self._dc_options_expires = 0
+        self._cdn_auth_keys = {}
+        self._cdn_auth_key_locks = {}
+        self._file_reference_refreshers = {}
+        self._file_reference_locks = {}
+        self._download_telemetry = {
+            "fetched_chunks": 0,
+            "yielded_chunks": 0,
+            "flood_waits": 0,
+            "flood_wait_seconds": 0,
+            "active_workers": 0,
+            "file_reference_refreshes": 0,
+            "worker_failures": 0,
+        }
 
         self.is_connected = None
         self.is_initialized = None
@@ -522,7 +566,41 @@ class Client(Methods):
         self.media_pool_reaper_task = None
         self.media_pool_reaper_event = asyncio.Event()
 
-        self.loop = utils.get_event_loop()
+        self.update_state_machine = UpdateStateMachine(self)
+        self._last_update_monotonic = time.monotonic()
+
+        self.loop = None
+
+    @property
+    def loop(self) -> asyncio.AbstractEventLoop:
+        """Return the running loop this client is bound to.
+
+        Clients are often constructed before ``asyncio.run()`` starts the real
+        application loop. Resolve the loop lazily, replace stale non-running
+        loops, and fail loudly if an already-bound client is used from another
+        live loop.
+        """
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            if self._loop is None:
+                self._loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(self._loop)
+            return self._loop
+
+        if self._loop is running:
+            return running
+
+        if self._loop is not None and self._loop.is_running():
+            msg = "Client is bound to a different running event loop"
+            raise RuntimeError(msg)
+
+        self._loop = running
+        return running
+
+    @loop.setter
+    def loop(self, value: asyncio.AbstractEventLoop | None) -> None:
+        self._loop = value
 
     def __enter__(self):
         return self.start()
@@ -559,6 +637,97 @@ class Client(Methods):
         # Shared per-loop budget bounding queued-but-unsent upload parts across
         # every client on the loop (wzgram parity).
         return transfer_budget(self.MAX_READ_AHEAD_CHUNKS)
+
+    def _set_dc_options(self, options: list, expires: int = 0) -> None:
+        """Cache Telegram-configured DC endpoints for later reconnects."""
+        self._dc_options = list(options)
+        self._dc_options_expires = expires
+
+    def _get_dc_endpoint(
+        self,
+        dc_id: int,
+        *,
+        test_mode: bool,
+        ipv6: bool,
+        media: bool,
+        cdn: bool = False,
+        attempt: int = 0,
+    ) -> tuple[str, int]:
+        """Select a config-supplied endpoint, rotating across healthy choices.
+
+        ``tcpo_only`` endpoints need a transport secret this connection stack
+        does not implement, and CDN/media-only flags are matched deliberately.
+        Static DataCenter entries remain the bootstrap fallback until the first
+        help.GetConfig reply is received.
+        """
+        matches = []
+        for option in self._dc_options:
+            if option.id != dc_id:
+                continue
+            if bool(option.ipv6) != bool(ipv6):
+                continue
+            if bool(option.cdn) != bool(cdn):
+                continue
+            if option.tcpo_only:
+                continue
+            if not media and option.media_only:
+                continue
+            matches.append(option)
+
+        if media:
+            # Prefer media-only edges for media sessions, while retaining
+            # general endpoints as valid fallbacks.
+            matches.sort(key=lambda option: not option.media_only)
+
+        if matches:
+            option = matches[attempt % len(matches)]
+            return option.ip_address, option.port
+
+        return DataCenter(dc_id, test_mode, ipv6, media)
+
+    @property
+    def download_stats(self) -> dict:
+        """Process-local download queue, worker, memory and flood telemetry."""
+        budget = get_download_budget()
+        read_ahead = self.read_ahead_slots
+        return {
+            **self._download_telemetry,
+            "transmission_permits_in_use": (
+                self.max_concurrent_transmissions
+                - self.get_file_semaphore._value
+            ),
+            "byte_budget_used": budget.used,
+            "byte_budget_total": budget.total,
+            "readahead_slots_in_use": self.MAX_READ_AHEAD_CHUNKS - read_ahead._value,
+            "dc_gates": {
+                dc_id: {
+                    "slots": gate.slots,
+                    "max_slots": gate.max_slots,
+                    "in_flight": gate.in_flight,
+                    "flood_cooldown_seconds": max(0.0, gate._clamp_until - time.monotonic()),
+                }
+                for dc_id, gate in self.__dict__.get("_request_gates", {}).items()
+            },
+        }
+
+    @property
+    def upload_stats(self) -> dict:
+        """Process-local upload queue, acknowledgement and flood telemetry."""
+        return {
+            **self._upload_telemetry,
+            "transmission_permits_in_use": (
+                self.max_concurrent_transmissions
+                - self.save_file_semaphore._value
+            ),
+            "dc_pacers": {
+                dc_id: {
+                    "rate": pacer.rate,
+                    "ceiling": pacer._ceiling,
+                    "last_flood_at": pacer.last_flood_at,
+                }
+                for dc_id, pacer in self._upload_pacers.items()
+            },
+        }
 
     async def media_pool_reaper(self) -> None:
         """Close media sessions that have gone idle since their transfer ended."""
@@ -597,9 +766,12 @@ class Client(Methods):
                 pool = self.media_session_pools.get(dc_id) or []
                 keep = []
 
+                leased = self._media_pool_demand.get(dc_id, 0) > 0
+
                 for session in pool:
                     if (
-                        session.results
+                        leased
+                        or session.results
                         or session.is_restarting
                         or now - session.last_used < idle_timeout
                     ):
@@ -893,286 +1065,24 @@ class Client(Methods):
 
         return is_min
 
+    async def _save_update_state(self, state) -> None:
+        return await self.update_state_machine.save(state)
+
     async def handle_updates(self, updates) -> None:
-        self.last_update_time = datetime.now()
+        return await self.update_state_machine.handle(updates)
 
-        if isinstance(updates, (raw.types.Updates, raw.types.UpdatesCombined)):
-            is_min = any(
-                (
-                    await self.fetch_peers(updates.users),
-                    await self.fetch_peers(updates.chats),
-                )
-            )
+    def _recover_too_long(self, key, pts) -> None:
+        return self.update_state_machine.recover_too_long(key, pts)
 
-            users = {u.id: u for u in updates.users}
-            chats = {c.id: c for c in updates.chats}
-
-            for update in updates.updates:
-                channel_id = getattr(
-                    getattr(
-                        getattr(
-                            update,
-                            "message",
-                            None,
-                        ),
-                        "peer_id",
-                        None,
-                    ),
-                    "channel_id",
-                    None,
-                ) or getattr(update, "channel_id", None)
-
-                pts = getattr(update, "pts", None)
-                pts_count = getattr(update, "pts_count", None)
-
-                if pts and not self.skip_updates:
-                    await self.storage.update_state(
-                        (
-                            utils.get_channel_id(channel_id) if channel_id else 0,
-                            pts,
-                            None,
-                            updates.date,
-                            updates.seq,
-                        ),
-                    )
-
-                if isinstance(update, raw.types.UpdateChannelTooLong):
-                    log.info(update)
-
-                if isinstance(update, raw.types.UpdateNewChannelMessage) and is_min:
-                    message = update.message
-
-                    if not isinstance(message, raw.types.MessageEmpty):
-                        try:
-                            diff = await self.invoke(
-                                raw.functions.updates.GetChannelDifference(
-                                    channel=await self.resolve_peer(
-                                        utils.get_channel_id(channel_id)
-                                    ),
-                                    filter=raw.types.ChannelMessagesFilter(
-                                        ranges=[
-                                            raw.types.MessageRange(
-                                                min_id=update.message.id,
-                                                max_id=update.message.id,
-                                            )
-                                        ],
-                                    ),
-                                    pts=pts - pts_count,
-                                    limit=pts,
-                                    force=False,
-                                ),
-                            )
-                        except (
-                            ChannelPrivate,
-                            PersistentTimestampOutdated,
-                            PersistentTimestampInvalid,
-                        ):
-                            pass
-                        else:
-                            if not isinstance(
-                                diff, raw.types.updates.ChannelDifferenceEmpty
-                            ):
-                                users.update({u.id: u for u in diff.users})
-                                chats.update({c.id: c for c in diff.chats})
-
-                self.dispatcher.updates_queue.put_nowait((update, users, chats))
-        elif isinstance(
-            updates, (raw.types.UpdateShortMessage, raw.types.UpdateShortChatMessage)
-        ):
-            if not self.skip_updates:
-                await self.storage.update_state(
-                    (
-                        0,
-                        updates.pts,
-                        None,
-                        updates.date,
-                        None,
-                    ),
-                )
-
-            diff = await self.invoke(
-                raw.functions.updates.GetDifference(
-                    pts=updates.pts - updates.pts_count,
-                    date=updates.date,
-                    qts=-1,
-                ),
-            )
-
-            if diff.new_messages:
-                self.dispatcher.updates_queue.put_nowait(
-                    (
-                        raw.types.UpdateNewMessage(
-                            message=diff.new_messages[0],
-                            pts=updates.pts,
-                            pts_count=updates.pts_count,
-                        ),
-                        {u.id: u for u in diff.users},
-                        {c.id: c for c in diff.chats},
-                    )
-                )
-            elif diff.other_updates:  # The other_updates list can be empty
-                self.dispatcher.updates_queue.put_nowait(
-                    (diff.other_updates[0], {}, {})
-                )
-        elif isinstance(updates, raw.types.UpdateShort):
-            self.dispatcher.updates_queue.put_nowait((updates.update, {}, {}))
-        elif isinstance(updates, raw.types.UpdatesTooLong):
-            log.info(updates)
-
-    async def recover_gaps(self) -> tuple[int, int]:
-        if self.skip_updates:
-            log.info("Recover gaps disabled in client params. Skipping recovery")
-            return (0, 0)
-
-        states = await self.storage.update_state()
-
-        if not states:
-            log.info("No states found, skipping recovery")
-            return (0, 0)
-
-        message_updates_counter = 0
-        other_updates_counter = 0
-
-        log.info("Started gaps recovering...")
-
-        for local_state in states:
-            id, local_pts, _local_qts, local_date, local_seq = local_state
-
-            prev_pts = 0
-
-            while True:
-                try:
-                    diff = await self.invoke(
-                        raw.functions.updates.GetChannelDifference(
-                            channel=await self.resolve_peer(id),
-                            filter=raw.types.ChannelMessagesFilterEmpty(),
-                            pts=local_pts,
-                            limit=10000,
-                            force=False,
-                        )
-                        if id < 0 or id > MIN_MONOFORUM_CHANNEL_ID
-                        else raw.functions.updates.GetDifference(
-                            pts=local_pts,
-                            date=local_date,
-                            qts=0,
-                        ),
-                    )
-                except (
-                    ChannelPrivate,
-                    ChannelInvalid,
-                    PersistentTimestampOutdated,
-                    PersistentTimestampInvalid,
-                ):
-                    break
-
-                if isinstance(diff, raw.types.updates.DifferenceEmpty):
-                    await self.storage.update_state(
-                        (
-                            id,
-                            local_pts,
-                            None,
-                            diff.date,
-                            diff.seq,
-                        ),
-                    )
-                    break
-                if isinstance(diff, raw.types.updates.DifferenceTooLong):
-                    await self.storage.update_state(
-                        (
-                            id,
-                            diff.pts,
-                            None,
-                            local_date,
-                            local_seq,
-                        ),
-                    )
-                    continue
-                if isinstance(diff, raw.types.updates.Difference):
-                    local_pts = diff.state.pts
-                    local_date = diff.state.date
-                    local_seq = diff.state.seq
-                elif isinstance(diff, raw.types.updates.DifferenceSlice):
-                    local_pts = diff.intermediate_state.pts
-                    local_date = diff.intermediate_state.date
-                    local_seq = diff.intermediate_state.seq
-
-                    if prev_pts == local_pts:
-                        break
-
-                    prev_pts = local_pts
-                elif isinstance(diff, raw.types.updates.ChannelDifferenceEmpty):
-                    await self.storage.update_state(
-                        (
-                            id,
-                            diff.pts,
-                            None,
-                            local_date,
-                            local_seq,
-                        ),
-                    )
-                    break
-                elif isinstance(diff, raw.types.updates.ChannelDifferenceTooLong):
-                    await self.storage.update_state(
-                        (
-                            id,
-                            diff.dialog.pts,
-                            None,
-                            local_date,
-                            local_seq,
-                        ),
-                    )
-                    continue
-                elif isinstance(diff, raw.types.updates.ChannelDifference):
-                    local_pts = diff.pts
-
-                users = {i.id: i for i in diff.users}
-                chats = {i.id: i for i in diff.chats}
-
-                for message in diff.new_messages:
-                    message_updates_counter += 1
-                    self.dispatcher.updates_queue.put_nowait(
-                        (
-                            raw.types.UpdateNewMessage(
-                                message=message,
-                                pts=local_pts,
-                                pts_count=-1,
-                            ),
-                            users,
-                            chats,
-                        ),
-                    )
-
-                for update in diff.other_updates:
-                    other_updates_counter += 1
-                    self.dispatcher.updates_queue.put_nowait(
-                        (update, users, chats),
-                    )
-
-                if isinstance(
-                    diff,
-                    (raw.types.updates.Difference, raw.types.updates.ChannelDifference),
-                ):
-                    break
-
-            await self.storage.update_state(
-                (
-                    id,
-                    local_pts,
-                    None,
-                    local_date,
-                    local_seq,
-                ),
-            )
-
-        log.info(
-            "Recovered %s messages and %s updates",
-            message_updates_counter,
-            other_updates_counter,
-        )
-        return (message_updates_counter, other_updates_counter)
+    async def _recover_too_long_state(self, key, pts) -> None:
+        return await self.update_state_machine.recover_too_long_state(key, pts)
 
     async def load_session(self) -> None:
         await self.storage.open()
+        self.update_state_machine.state_marks = {
+            state[0]: (state[1], state[2])
+            for state in (await self.storage.update_state() or [])
+        }
 
         session_empty = any(
             [
@@ -1199,6 +1109,15 @@ class Client(Methods):
             await self.storage.date(0)
 
             await self.storage.test_mode(self.test_mode)
+            if callable(getattr(self.storage, "server_address", None)):
+                address, port = DataCenter(
+                    await self.storage.dc_id(),
+                    await self.storage.test_mode(),
+                    self.ipv6,
+                    False,
+                )
+                await self.storage.server_address(address)
+                await self.storage.port(port)
             await self.storage.auth_key(
                 await Auth(
                     self,
@@ -1403,21 +1322,34 @@ class Client(Methods):
         mcfn = re.sub("\\\\", "/", os.path.join(directory, file_name))
         temp_file_path = os.path.abspath(mcfn) + ".temp"
         file = BytesIO() if in_memory else open(temp_file_path, "wb")
+        downloaded_bytes = 0
 
         try:
-            async for chunk in self.get_file(
+            stream = self.get_file(
                 file_id, file_size, 0, 0, progress, progress_args
-            ):
-                file.write(chunk)
+            )
+            try:
+                async for chunk in stream:
+                    file.write(chunk)
+                    downloaded_bytes += len(chunk)
+            finally:
+                await stream.aclose()
+
+            if file_size > 0 and downloaded_bytes != file_size:
+                raise PartialDownloadError(
+                    f"download incomplete: got {downloaded_bytes} bytes, "
+                    f"expected {file_size}"
+                )
         except BaseException as e:
             if not in_memory:
                 file.close()
-                os.remove(temp_file_path)
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(temp_file_path)
 
-            if isinstance(e, asyncio.CancelledError):
-                raise
+            if isinstance(e, pyrogram.StopTransmission):
+                return None
 
-            return None
+            raise
         else:
             if in_memory:
                 file.name = file_name
@@ -1427,6 +1359,84 @@ class Client(Methods):
             file_path = os.path.splitext(temp_file_path)[0]
             shutil.move(temp_file_path, file_path)
             return file_path
+
+    async def _get_cdn_auth_key(self, dc_id: int) -> bytes:
+        """Return the separate auth key used for one CDN DC."""
+        key = self._cdn_auth_keys.get(dc_id)
+        if key is not None:
+            return key
+
+        lock = self._cdn_auth_key_locks.setdefault(dc_id, asyncio.Lock())
+        async with lock:
+            key = self._cdn_auth_keys.get(dc_id)
+            if key is None:
+                key = await Auth(self, dc_id, await self.storage.test_mode()).create()
+                self._cdn_auth_keys[dc_id] = key
+            return key
+
+    async def _refresh_file_reference(
+        self, file_id: FileId, stale_reference: bytes | None = None
+    ) -> bool:
+        """Refresh an expired file reference through its source-message context.
+
+        Parallel workers commonly fail on the same stale reference. The lock
+        both serializes source-message fetches and lets losers of the race
+        observe the winner's refreshed reference without refetching it.
+        """
+        key = (file_id.media_id, file_id.access_hash)
+        refresher = self._file_reference_refreshers.get(key)
+        if refresher is None:
+            return False
+
+        if stale_reference is None:
+            stale_reference = file_id.file_reference
+
+        lock = self._file_reference_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            if file_id.file_reference != stale_reference:
+                return True
+            return bool(await refresher())
+
+    def _register_file_reference_refresher(
+        self, file_id: FileId, refresher: Callable
+    ) -> None:
+        key = (file_id.media_id, file_id.access_hash)
+        if len(self._file_reference_refreshers) >= 1024:
+            self._file_reference_refreshers.pop(next(iter(self._file_reference_refreshers)))
+        self._file_reference_refreshers[key] = refresher
+
+    @staticmethod
+    def _validate_cdn_chunk_hashes(
+        decrypted_chunk: bytes,
+        chunk_offset: int,
+        hashes_by_offset: dict,
+    ) -> None:
+        """Validate a CDN chunk against hashes at their explicit file offsets."""
+        position = chunk_offset
+        end = chunk_offset + len(decrypted_chunk)
+
+        while position < end:
+            file_hash = hashes_by_offset.get(position)
+            CDNFileHashMismatch.check(
+                file_hash is not None,
+                f"CDN hash present for offset {position}",
+            )
+            CDNFileHashMismatch.check(
+                file_hash.offset == position,
+                f"CDN hash offset {file_hash.offset} == {position}",
+            )
+
+            start = position - chunk_offset
+            segment = decrypted_chunk[start : start + file_hash.limit]
+            CDNFileHashMismatch.check(
+                len(segment) == file_hash.limit,
+                f"CDN hash segment length at offset {position}",
+            )
+            CDNFileHashMismatch.check(
+                file_hash.hash == sha256(segment).digest(),
+                f"CDN hash bytes at offset {position}",
+            )
+            position += file_hash.limit
 
     @staticmethod
     def _file_location(file_id: FileId):
@@ -1490,443 +1500,23 @@ class Client(Methods):
         chunk_size: int = 1024 * 1024,
         aux_sources: list | None = None,
     ) -> AsyncGenerator[bytes, None] | None:
-        if (
-            chunk_size <= 0
-            or chunk_size > 1024 * 1024
-            or chunk_size % 4096 != 0
-        ):
-            msg = "chunk_size must be a multiple of 4096 within (0, 1 MiB]"
-            raise ValueError(msg)
-
-        async with self.get_file_semaphore:
-            location = self._file_location(file_id)
-
-            current = 0
-            total = abs(limit) or (1 << 31) - 1
-            offset_bytes = abs(offset) * chunk_size
-            _last_progress_time = 0.0
-
-            dc_id = file_id.dc_id
-
-            async def _report_progress(sent: int, total_size: int) -> None:
-                if not progress:
-                    return
-                nonlocal _last_progress_time
-                now = time.monotonic()
-                if now - _last_progress_time < 0.1:
-                    return
-                _last_progress_time = now
-
-                async def report() -> None:
-                    try:
-                        if inspect.iscoroutinefunction(progress):
-                            await progress(sent, total_size, *progress_args)
-                        else:
-                            await self.loop.run_in_executor(
-                                self.executor,
-                                functools.partial(
-                                    progress, sent, total_size, *progress_args
-                                ),
-                            )
-                    except Exception as e:
-                        log.warning("Download progress callback error: %s", e)
-
-                asyncio.ensure_future(report())
-
-            # In-flight accounting: every GetFile response materializes a
-            # full chunk in RAM, so reservations (chunk_size each) are taken
-            # from the process-wide budget before fetching and returned once
-            # the chunk leaves our hands. `held` tracks outstanding
-            # reservations so the finally below can always balance the books.
-            budget = get_download_budget()
-            held = [0]
-
-            async def _acq(n: int) -> None:
-                await budget.acquire(n)
-                held[0] += n
-
-            async def _rel(n: int) -> None:
-                # Release first, decrement after: a cancel between the two
-                # can only over-count `held` (the outer finally then
-                # releases a little extra) rather than leak a reservation.
-                try:
-                    await budget.release(n)
-                finally:
-                    held[0] -= n
-
-            async def _acq_chunk(off: int, n: int) -> bool:
-                """Reserve ``n`` budget bytes for fetching ``off``.
-
-                Returns False without reserving when ``off`` is the chunk
-                the consumer is currently waiting for — the head-of-line
-                bypass. Without it, a full budget held by out-of-order
-                buffered chunks starves the one fetch that can unblock
-                the stream: guaranteed deadlock. Re-checked continuously
-                while waiting (an offset may *become* needed mid-wait).
-                """
-                while off != offset_bytes:
-                    try:
-                        await asyncio.wait_for(
-                            budget.acquire(n), timeout=0.25
-                        )
-                    except asyncio.TimeoutError:
-                        continue
-                    held[0] += n
-                    return True
-                return False
-
-            try:
-                # Reuse the persistent media pool (same pool as uploads) so a
-                # download doesn't pay a full TCP+auth handshake every time.
-                pool = await self._get_media_session_pool(dc_id, 1)
-                session = pool[0]
-
-                await _acq(chunk_size)
-                r = await session.invoke(
-                    raw.functions.upload.GetFile(
-                        location=location,
-                        offset=offset_bytes,
-                        limit=chunk_size,
-                    ),
-                    sleep_threshold=30,
-                )
-
-                if isinstance(r, raw.types.upload.File):
-                    first_chunk = r.bytes
-                    yield first_chunk
-                    await _rel(chunk_size)
-                    current += 1
-                    offset_bytes += chunk_size
-                    await _report_progress(
-                        min(offset_bytes, file_size)
-                        if file_size != 0
-                        else offset_bytes,
-                        file_size,
-                    )
-
-                    if (
-                        not first_chunk
-                        or len(first_chunk) < chunk_size
-                        or current >= total
-                    ):
-                        return
-
-                    # Sequential fallback when file size is unknown (streaming
-                    # callers / photos without a size field).
-                    if file_size <= 0:
-                        while current < total:
-                            await _acq(chunk_size)
-                            r = await session.invoke(
-                                raw.functions.upload.GetFile(
-                                    location=location,
-                                    offset=offset_bytes,
-                                    limit=chunk_size,
-                                ),
-                                sleep_threshold=30,
-                            )
-                            chunk = r.bytes
-                            if not chunk:
-                                return
-                            yield chunk
-                            await _rel(chunk_size)
-                            current += 1
-                            offset_bytes += chunk_size
-                            await _report_progress(
-                                min(offset_bytes, file_size)
-                                if file_size != 0
-                                else offset_bytes,
-                                file_size,
-                            )
-                            if len(chunk) < chunk_size or current >= total:
-                                return
-                        return
-
-                    # Parallel download (aria2c-style work queue) using the
-                    # media-session pool. Ported from wzgram — this is the
-                    # download-side twin of the persistent upload pool.
-                    n_parallel = min(
-                        self.DOWNLOAD_POOL_SIZE,
-                        math.ceil((file_size - offset_bytes) / chunk_size) or 1,
-                    )
-
-                    # Source lanes: (client, decoded FileId). Extra lanes
-                    # spread the GetFile load across bot accounts — each
-                    # lane's FileId carries *its own* file_reference
-                    # (references are per-session on Telegram's side, so
-                    # the caller resolves one per aux client upstream).
-                    lane_fids: list = [(self, file_id)]
-                    for aux_client, aux_fid in aux_sources or []:
-                        if aux_client is None or aux_client is self:
-                            continue
-                        try:
-                            if isinstance(aux_fid, str):
-                                aux_fid = FileId.decode(aux_fid)
-                            if (
-                                getattr(aux_fid, "file_unique_id", None)
-                                != getattr(file_id, "file_unique_id", None)
-                            ):
-                                msg = "file_unique_id mismatch"
-                                raise ValueError(msg)
-                            lane_fids.append((aux_client, aux_fid))
-                        except Exception as e:
-                            log.warning(
-                                "Skipping aux download lane "
-                                f"{getattr(aux_client, 'name', '?')}: {e}"
-                            )
-
-                    n_lanes = len(lane_fids)
-                    per_lane = max(1, math.ceil(n_parallel / n_lanes))
-                    lanes = []
-                    for lane_client, lane_fid in lane_fids:
-                        lanes.append(
-                            (
-                                lane_client._file_location(lane_fid),
-                                await lane_client._get_media_session_pool(
-                                    lane_fid.dc_id, per_lane
-                                ),
-                                lane_client._get_request_gate(
-                                    lane_fid.dc_id, per_lane
-                                ),
-                            )
-                        )
-
-                    work = asyncio.Queue()
-                    chunks_needed = min(
-                        total - current,
-                        math.ceil((file_size - offset_bytes) / chunk_size),
-                    )
-                    for i in range(chunks_needed):
-                        work.put_nowait(offset_bytes + i * chunk_size)
-
-                    received = {}
-                    data_ready = asyncio.Event()
-
-                    async def _worker(i: int) -> None:
-                        lane_location, lane_pool, lane_gate = (
-                            lanes[i % n_lanes]
-                        )
-                        s = lane_pool[(i // n_lanes) % len(lane_pool)]
-                        while True:
-                            try:
-                                off = work.get_nowait()
-                            except asyncio.QueueEmpty:
-                                return
-
-                            # Budget-gated fetch with FloodWait retry. Uses
-                            # Session.send (not invoke) so every FloodWait —
-                            # not just ones over sleep_threshold — reaches the
-                            # lane's RequestGate, which halves its concurrency
-                            # and lets the account cool off. The reservation
-                            # is released for the sleep so other streams
-                            # aren't starved by our rate-limit pause.
-                            chunk_data = None
-                            budgeted = await _acq_chunk(off, chunk_size)
-                            for attempt in range(5):
-                                await lane_gate.acquire()
-                                try:
-                                    with contextlib.suppress(
-                                        asyncio.TimeoutError
-                                    ):
-                                        await asyncio.wait_for(
-                                            s.is_started.wait(), 10
-                                        )
-                                    t0 = time.monotonic()
-                                    rr = await s.send(
-                                        raw.functions.upload.GetFile(
-                                            location=lane_location,
-                                            offset=off,
-                                            limit=chunk_size,
-                                        ),
-                                        timeout=30,
-                                    )
-                                    if not isinstance(
-                                        rr, raw.types.upload.File
-                                    ):
-                                        msg = f"unexpected {type(rr).__name__}"
-                                        raise TypeError(msg)
-                                except (FloodWait, FloodPremiumWait) as e:
-                                    await lane_gate.release(flood=True)
-                                    if budgeted:
-                                        await _rel(chunk_size)
-                                        budgeted = False
-                                    if attempt == 4:
-                                        raise
-                                    wait = min(e.value, 300)
-                                    log.warning(
-                                        f"[{self.name}] FloodWait {wait}s on "
-                                        f"GetFile (offset {off}), retry "
-                                        f"{attempt + 1}/4"
-                                    )
-                                    await asyncio.sleep(wait)
-                                    budgeted = await _acq_chunk(
-                                        off, chunk_size
-                                    )
-                                except Exception:
-                                    await lane_gate.release()
-                                    if budgeted:
-                                        await _rel(chunk_size)
-                                        budgeted = False
-                                    raise
-                                else:
-                                    await lane_gate.release(
-                                        pressure=(
-                                            time.monotonic() - t0 > 1.5
-                                        )
-                                    )
-                                    chunk_data = rr.bytes
-                                    break
-
-                            received[off] = (chunk_data, budgeted)
-                            data_ready.set()
-
-                            if len(chunk_data) < chunk_size:
-                                return
-
-                    tasks = [
-                        asyncio.ensure_future(_worker(i))
-                        for i in range(n_parallel)
-                    ]
-
-                    try:
-                        while current < total:
-                            while offset_bytes not in received:
-                                for t in tasks:
-                                    if t.done():
-                                        exc = t.exception()
-                                        if exc and not isinstance(
-                                            exc, asyncio.CancelledError
-                                        ):
-                                            raise exc
-                                if all(t.done() for t in tasks):
-                                    return
-                                await data_ready.wait()
-                                data_ready.clear()
-
-                            chunk, budgeted = received.pop(offset_bytes)
-                            if budgeted:
-                                await _rel(chunk_size)
-                            yield chunk
-                            current += 1
-                            offset_bytes += chunk_size
-                            await _report_progress(
-                                min(offset_bytes, file_size)
-                                if file_size != 0
-                                else offset_bytes,
-                                file_size,
-                            )
-
-                            if len(chunk) < chunk_size or current >= total:
-                                return
-                    finally:
-                        for t in tasks:
-                            if not t.done():
-                                t.cancel()
-
-                elif isinstance(r, raw.types.upload.FileCdnRedirect):
-                    cdn_session = Session(
-                        self,
-                        r.dc_id,
-                        await Auth(
-                            self, r.dc_id, await self.storage.test_mode()
-                        ).create(),
-                        await self.storage.test_mode(),
-                        is_media=True,
-                        is_cdn=True,
-                    )
-
-                    try:
-                        await cdn_session.start()
-
-                        while True:
-                            await _acq(chunk_size)
-                            r2 = await cdn_session.invoke(
-                                raw.functions.upload.GetCdnFile(
-                                    file_token=r.file_token,
-                                    offset=offset_bytes,
-                                    limit=chunk_size,
-                                ),
-                            )
-
-                            if isinstance(r2, raw.types.upload.CdnFileReuploadNeeded):
-                                try:
-                                    await session.invoke(
-                                        raw.functions.upload.ReuploadCdnFile(
-                                            file_token=r.file_token,
-                                            request_token=r2.request_token,
-                                        ),
-                                    )
-                                except VolumeLocNotFound:
-                                    break
-                                else:
-                                    continue
-
-                            chunk = r2.bytes
-
-                            # Offload CDN AES + hash verify to the crypto pool
-                            # (wzgram pattern) so large CDN payloads don't block
-                            # the event loop.
-                            decrypted_chunk = await self.loop.run_in_executor(
-                                pyrogram.crypto_executor,
-                                aes.ctr256_decrypt,
-                                chunk,
-                                r.encryption_key,
-                                bytearray(
-                                    r.encryption_iv[:-4]
-                                    + (offset_bytes // 16).to_bytes(4, "big"),
-                                ),
-                            )
-
-                            hashes = await session.invoke(
-                                raw.functions.upload.GetCdnFileHashes(
-                                    file_token=r.file_token,
-                                    offset=offset_bytes,
-                                ),
-                            )
-
-                            def _check_all_hashes() -> None:
-                                for i, h in enumerate(hashes):
-                                    cdn_chunk = decrypted_chunk[
-                                        h.limit * i : h.limit * (i + 1)
-                                    ]
-                                    CDNFileHashMismatch.check(
-                                        h.hash == sha256(cdn_chunk).digest(),
-                                        "h.hash == sha256(cdn_chunk).digest()",
-                                    )
-
-                            await self.loop.run_in_executor(
-                                pyrogram.crypto_executor,
-                                _check_all_hashes,
-                            )
-
-                            yield decrypted_chunk
-                            await _rel(chunk_size)
-
-                            current += 1
-                            offset_bytes += chunk_size
-
-                            await _report_progress(
-                                min(offset_bytes, file_size)
-                                if file_size != 0
-                                else offset_bytes,
-                                file_size,
-                            )
-
-                            if len(chunk) < chunk_size or current >= total:
-                                break
-                    except Exception:
-                        raise
-                    finally:
-                        await cdn_session.stop()
-            except pyrogram.StopTransmission:
-                raise
-            except Exception as e:
-                log.exception(e)
-            finally:
-                # Balance any reservations still held — buffered chunks never
-                # consumed, a fetch in flight at GeneratorExit, etc.
-                if held[0] > 0:
-                    with contextlib.suppress(Exception):
-                        await budget.release(held[0])
+        transfer = DownloadTransfer(
+            self,
+            file_id,
+            file_size=file_size,
+            limit=limit,
+            offset=offset,
+            progress=progress,
+            progress_args=progress_args,
+            chunk_size=chunk_size,
+            aux_sources=aux_sources,
+        )
+        stream = transfer.stream()
+        try:
+            async for chunk in stream:
+                yield chunk
+        finally:
+            await stream.aclose()
 
     async def iter_download(
         self,
@@ -1995,30 +1585,38 @@ class Client(Methods):
         )
         remaining = (end - offset) if end is not None else None
 
-        async for chunk in self.get_file(
+        stream = self.get_file(
             file_id,
             file_size=file_size,
             limit=n_chunks,
             offset=base // chunk_size,
             chunk_size=chunk_size,
             aux_sources=aux_sources,
-        ):
-            view = memoryview(chunk)
-            if first_cut:
-                if len(view) <= first_cut:
-                    first_cut -= len(view)
-                    continue
-                view = view[first_cut:]
-                first_cut = 0
-            if remaining is not None and len(view) > remaining:
-                view = view[:remaining]
-            if not len(view):
-                break
-            yield view
-            if remaining is not None:
-                remaining -= len(view)
-                if remaining <= 0:
-                    return
+        )
+
+        try:
+            async for chunk in stream:
+                view = memoryview(chunk)
+                if first_cut:
+                    if len(view) <= first_cut:
+                        first_cut -= len(view)
+                        continue
+                    view = view[first_cut:]
+                    first_cut = 0
+                if remaining is not None and len(view) > remaining:
+                    view = view[:remaining]
+                if not len(view):
+                    break
+                yield view
+                if remaining is not None:
+                    remaining -= len(view)
+                    if remaining <= 0:
+                        return
+        finally:
+            # Ranged downloads often finish before the underlying whole-file
+            # stream reaches EOF. Closing the generator is what releases its
+            # media-pool leases, byte reservations and download workers.
+            await stream.aclose()
 
     def guess_mime_type(self, filename: str) -> str | None:
         return self.mimetypes.guess_type(filename)[0]
@@ -2043,31 +1641,15 @@ class Client(Methods):
         primary = await get_session(self, dc_id)
         return primary.auth_key
 
-    @contextlib.asynccontextmanager
-    async def _media_pool(self, dc_id: int, n: int):
+    def _media_pool(self, dc_id: int, n: int) -> MediaPoolLease:
         """Lease the shared media pool for ``dc_id``, sized by total demand.
 
         Concurrent callers add their demand so the pool is built once to the
         aggregate size (capped by ``MEDIA_POOL_CAP``) instead of being rebuilt
-        per transfer.
+        per transfer. The returned :class:`MediaPoolLease` owns that demand
+        until its asynchronous context exits.
         """
-        self._media_pool_demand[dc_id] = self._media_pool_demand.get(dc_id, 0) + n
-        task = asyncio.ensure_future(
-            self._get_media_session_pool(
-                dc_id, min(self._media_pool_demand[dc_id], self.MEDIA_POOL_CAP)
-            )
-        )
-        task.add_done_callback(lambda t: t.cancelled() or t.exception())
-
-        try:
-            yield task
-        finally:
-            remaining = self._media_pool_demand.get(dc_id, n) - n
-
-            if remaining > 0:
-                self._media_pool_demand[dc_id] = remaining
-            else:
-                self._media_pool_demand.pop(dc_id, None)
+        return MediaPoolLease(self, dc_id, n)
 
     async def _make_media_session(
         self,
@@ -2148,10 +1730,7 @@ class Client(Methods):
                 else:
                     # Dropping it here puts it out of the reaper's reach; its
                     # socket and tasks must still be torn down.
-                    stop_task = self.loop.create_task(session.stop())
-                    stop_task.add_done_callback(
-                        lambda t: t.cancelled() or t.exception()
-                    )
+                    utils.run_in_background(session.stop(), self.loop)
 
             needed = n - len(pool)
 

@@ -53,15 +53,39 @@ class Initialize:
 
         self.load_plugins()
 
-        await self.dispatcher.start()
+        try:
+            await self.dispatcher.start()
 
-        self.updates_watchdog_task = asyncio.create_task(self.updates_watchdog())
+            if not self.no_updates:
+                self.updates_watchdog_task = self.loop.create_task(
+                    self.updates_watchdog()
+                )
 
-        # Idle media sessions cost a socket apiece; the reaper retires pool
-        # members that have done no work for MEDIA_SESSION_IDLE_TIMEOUT.
-        if self.media_pool_reaper_task is None:
-            self.media_pool_reaper_task = asyncio.create_task(
-                self.media_pool_reaper()
-            )
+            # Idle media sessions cost a socket apiece; the reaper retires pool
+            # members that have done no work for MEDIA_SESSION_IDLE_TIMEOUT.
+            if self.media_pool_reaper_task is None:
+                self.media_pool_reaper_task = self.loop.create_task(
+                    self.media_pool_reaper()
+                )
+        except BaseException:
+            # ``is_initialized`` is still false, so terminate() would refuse to
+            # clean up whatever partially started. Roll it back here.
+            for name in ("updates_watchdog_task", "media_pool_reaper_task"):
+                task = getattr(self, name)
+
+                if task is not None:
+                    task.cancel()
+                    try:
+                        await task
+                    except (Exception, asyncio.CancelledError):
+                        pass
+                    setattr(self, name, None)
+
+            try:
+                await self.dispatcher.stop()
+            except Exception:
+                log.exception("Error stopping dispatcher after failed initialize")
+
+            raise
 
         self.is_initialized = True

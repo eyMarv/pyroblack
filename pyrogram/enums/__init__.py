@@ -59,6 +59,7 @@ from .profile_tab import ProfileTab
 from .reaction_type import ReactionType
 from .reply_color import ReplyColor
 from .sent_code_type import SentCodeType
+from .sticker_format import StickerFormat
 from .sticker_type import StickerType
 from .stories_privacy_rules import StoriesPrivacyRules
 from .story_privacy import StoryPrivacy
@@ -108,6 +109,7 @@ __all__ = [
     "ReactionType",
     "ReplyColor",
     "SentCodeType",
+    "StickerFormat",
     "StickerType",
     "StoriesPrivacyRules",
     "StoryPrivacy",

@@ -49,6 +49,10 @@ class TCPIntermediate(TCP):
         await super().send(b"\xee" * 4)
 
     async def send(self, data: bytes, *args) -> None:
+        if len(data) > self.MAX_FRAME_SIZE:
+            msg = f"MTProto frame too large: {len(data)} bytes"
+            raise ValueError(msg)
+
         await super().send(pack("<i", len(data)) + data)
 
     async def recv(self, length: int = 0) -> bytes | None:
@@ -57,4 +61,9 @@ class TCPIntermediate(TCP):
         if length is None:
             return None
 
-        return await super().recv(unpack("<i", length)[0])
+        frame_size = unpack("<i", length)[0]
+        if frame_size < 0 or frame_size > self.MAX_FRAME_SIZE:
+            msg = f"invalid MTProto frame size: {frame_size} bytes"
+            raise OSError(msg)
+
+        return await super().recv(frame_size)

@@ -20,13 +20,16 @@
 #  You should have received a copy of the GNU Lesser General Public License
 #  along with Pyroblack.  If not, see <http://www.gnu.org/licenses/>.
 
+import asyncio
 import logging
+from typing import Iterable, Optional, Tuple, Union
 
 import pyrogram
 from pyrogram import raw
 from pyrogram.errors import (
     ChannelInvalid,
     ChannelPrivate,
+    PeerIdInvalid,
     PersistentTimestampInvalid,
     PersistentTimestampOutdated,
 )
@@ -36,27 +39,26 @@ log = logging.getLogger(__name__)
 
 
 class RecoverGaps:
-    async def recover_gaps(self: "pyrogram.Client") -> tuple[int, int]:
-        """Restores updates for the time while the client was offline.
+    MAX_STALE_TIMESTAMP_RETRIES = 3
 
-        .. note::
+    async def recover_gaps(
+        self: "pyrogram.Client",
+        ids: Optional[Union[int, Iterable[int]]] = None,
+    ) -> Tuple[int, int]:
+        """Restore updates missed while the client was offline or overloaded.
 
-            To use this method, you must set the ``Client.skip_updates`` parameter to False, otherwise updates state saving and recovery will not work.
-
-        .. include:: /_includes/usable-by/users-bots.rst
-
-        Returns:
-            ``tuple``: The number of messages and updates recovered is returned.
-
+        ``ids`` may select one state key, several keys, or omit the argument to
+        recover every known key. Key ``0`` is private/other account state;
+        negative keys are channels.
         """
         message_updates_counter = 0
         other_updates_counter = 0
 
-        if self.skip_updates:
-            log.debug("Recover gaps disabled in client params. Skipping recovery")
-            return (message_updates_counter, other_updates_counter)
-
         states = await self.storage.update_state()
+
+        if ids is not None:
+            wanted = {ids} if isinstance(ids, int) else set(ids)
+            states = [state for state in states or () if state[0] in wanted]
 
         if not states:
             log.info("No states found, skipping recovery")
@@ -65,12 +67,27 @@ class RecoverGaps:
         log.info("Started gaps recovering...")
 
         for local_state in states:
-            id, local_pts, _local_qts, local_date, local_seq = local_state
+            id, local_pts, local_qts, local_date, local_seq = local_state
 
-            prev_pts = 0
+            if local_pts is None and (id != 0 or local_qts is None):
+                continue
+
+            stale_attempts = 0
+            unusable = False
+            failed = False
 
             while True:
                 try:
+                    if local_pts is None:
+                        state = await self.invoke(raw.functions.updates.GetState())
+                        local_pts, local_date, local_seq = (
+                            state.pts,
+                            state.date,
+                            state.seq,
+                        )
+
+                    request = (local_pts, local_qts)
+
                     diff = await self.invoke(
                         raw.functions.updates.GetChannelDifference(
                             channel=await self.resolve_peer(id),
@@ -83,48 +100,66 @@ class RecoverGaps:
                         else raw.functions.updates.GetDifference(
                             pts=local_pts,
                             date=local_date,
-                            qts=0,
+                            qts=local_qts or 0,
                         ),
                     )
-                except (ChannelPrivate, ChannelInvalid):
-                    await self.storage.update_state(id)
+                except (ChannelPrivate, ChannelInvalid, PeerIdInvalid):
+                    unusable = True
                     break
-                except (PersistentTimestampOutdated, PersistentTimestampInvalid):
+                except (PersistentTimestampOutdated, PersistentTimestampInvalid) as e:
+                    stale_attempts += 1
+
+                    if stale_attempts >= RecoverGaps.MAX_STALE_TIMESTAMP_RETRIES:
+                        log.info(
+                            "Dropping the stored state of %s: %s after %s attempts",
+                            id,
+                            e.ID,
+                            stale_attempts,
+                        )
+                        unusable = True
+                        break
+
+                    await asyncio.sleep(stale_attempts)
                     continue
+                except Exception:
+                    # Recovery normally runs during dispatcher startup. One
+                    # unavailable peer must not prevent every later peer, or
+                    # the client itself, from starting. Keep its state so the
+                    # next start tries again.
+                    log.exception("Gap recovery failed for %s", id)
+                    failed = True
+                    break
 
                 if isinstance(diff, raw.types.updates.DifferenceEmpty):
-                    await self.storage.update_state(
-                        (id, local_pts, None, diff.date, diff.seq),
+                    await self._save_update_state(
+                        (id, local_pts, local_qts, diff.date, diff.seq),
                     )
                     break
                 if isinstance(diff, raw.types.updates.DifferenceTooLong):
                     local_pts = diff.pts
-                    await self.storage.update_state(
-                        (id, local_pts, None, local_date, local_seq),
+                    await self._save_update_state(
+                        (id, local_pts, local_qts, local_date, local_seq),
                     )
                     continue
                 if isinstance(diff, raw.types.updates.Difference):
                     local_pts = diff.state.pts
+                    local_qts = diff.state.qts
                     local_date = diff.state.date
                     local_seq = diff.state.seq
                 elif isinstance(diff, raw.types.updates.DifferenceSlice):
                     local_pts = diff.intermediate_state.pts
+                    local_qts = diff.intermediate_state.qts
                     local_date = diff.intermediate_state.date
                     local_seq = diff.intermediate_state.seq
-
-                    if prev_pts == local_pts:
-                        break
-
-                    prev_pts = local_pts
                 elif isinstance(diff, raw.types.updates.ChannelDifferenceEmpty):
-                    await self.storage.update_state(
-                        (id, diff.pts, None, local_date, local_seq),
+                    await self._save_update_state(
+                        (id, diff.pts, local_qts, local_date, local_seq),
                     )
                     break
                 elif isinstance(diff, raw.types.updates.ChannelDifferenceTooLong):
                     local_pts = diff.dialog.pts
-                    await self.storage.update_state(
-                        (id, local_pts, None, local_date, local_seq),
+                    await self._save_update_state(
+                        (id, local_pts, local_qts, local_date, local_seq),
                     )
                     continue
                 elif isinstance(diff, raw.types.updates.ChannelDifference):
@@ -135,30 +170,38 @@ class RecoverGaps:
 
                 for message in diff.new_messages:
                     message_updates_counter += 1
-                    self.dispatcher.updates_queue.put_nowait(
-                        (
-                            raw.types.UpdateNewMessage(
-                                message=message,
-                                pts=local_pts,
-                                pts_count=-1,
-                            ),
-                            users,
-                            chats,
+                    await self.dispatcher.enqueue_update(
+                        raw.types.UpdateNewMessage(
+                            message=message,
+                            pts=local_pts,
+                            pts_count=-1,
                         ),
+                        users,
+                        chats,
                     )
 
                 for update in diff.other_updates:
                     other_updates_counter += 1
-                    self.dispatcher.updates_queue.put_nowait((update, users, chats))
+                    await self.dispatcher.enqueue_update(update, users, chats)
 
-                if isinstance(
-                    diff,
-                    (raw.types.updates.Difference, raw.types.updates.ChannelDifference),
-                ):
+                if isinstance(diff, raw.types.updates.Difference):
                     break
 
-            await self.storage.update_state(
-                (id, local_pts, None, local_date, local_seq),
+                if isinstance(diff, raw.types.updates.ChannelDifference) and diff.final:
+                    break
+
+                if (local_pts, local_qts) == request:
+                    break
+
+            if failed:
+                continue
+
+            if unusable:
+                await self._save_update_state(id)
+                continue
+
+            await self._save_update_state(
+                (id, local_pts, local_qts, local_date, local_seq),
             )
 
         log.info(

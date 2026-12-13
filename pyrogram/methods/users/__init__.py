@@ -46,8 +46,12 @@ from .update_personal_chat import UpdatePersonalChat
 from .update_profile import UpdateProfile
 from .update_status import UpdateStatus
 
+from .get_share_theme_backdrops import GetShareThemeBackdrops
+from .set_share_theme import SetShareTheme
 
 class Users(
+    GetShareThemeBackdrops,
+    SetShareTheme,
     BlockUser,
     CheckUsername,
     DeleteProfilePhotos,

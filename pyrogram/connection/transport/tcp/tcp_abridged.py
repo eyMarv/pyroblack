@@ -48,6 +48,10 @@ class TCPAbridged(TCP):
         await super().send(b"\xef")
 
     async def send(self, data: bytes, *args) -> None:
+        if len(data) > self.MAX_FRAME_SIZE:
+            msg = f"MTProto frame too large: {len(data)} bytes"
+            raise ValueError(msg)
+
         length = len(data) // 4
 
         await super().send(
@@ -71,4 +75,9 @@ class TCPAbridged(TCP):
             if length is None:
                 return None
 
-        return await super().recv(int.from_bytes(length, "little") * 4)
+        frame_size = int.from_bytes(length, "little") * 4
+        if frame_size > self.MAX_FRAME_SIZE:
+            msg = f"MTProto frame too large: {frame_size} bytes"
+            raise OSError(msg)
+
+        return await super().recv(frame_size)

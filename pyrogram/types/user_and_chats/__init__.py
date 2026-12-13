@@ -20,6 +20,11 @@
 #  You should have received a copy of the GNU Lesser General Public License
 #  along with Pyroblack.  If not, see <http://www.gnu.org/licenses/>.
 
+from .area_position import AreaPosition
+from .ton_nft import TonNft
+from .ton_nft_attribute import TonNftAttribute
+from .ton_wallet_card import TonWalletCard
+from .ton_wallet_card_sticker import TonWalletCardSticker
 from .birthdate import Birthdate
 from .birthday import Birthday
 from .business_info import BusinessInfo
@@ -43,6 +48,8 @@ from .chat_photo import ChatPhoto
 from .chat_preview import ChatPreview
 from .chat_privileges import ChatPrivileges
 from .chat_reactions import ChatReactions
+from .share_theme_backdrop import ShareThemeBackdrop
+from .share_theme import ShareTheme
 from .chat_shared import ChatShared
 from .dialog import Dialog
 from .emoji_status import EmojiStatus
@@ -78,6 +85,10 @@ from .folder_invite_link import FolderInviteLink
 from .global_privacy_settings import GlobalPrivacySettings
 from .rtmp_url import RtmpUrl
 from .user_rating import UserRating
+from .ton_wallet_ownership_proof import TonWalletOwnershipProof
+from .ton_wallet_ownership_proof_challenge import TonWalletOwnershipProofChallenge
+from .ton_wallet_state import TonWalletState
+from .user_ton_wallet_address import UserTonWalletAddress
 from .verification_status import VerificationStatus
 from .video_chat_ended import VideoChatEnded
 from .video_chat_members_invited import VideoChatMembersInvited
@@ -87,6 +98,11 @@ from .video_chat_started import VideoChatStarted
 
 __all__ = [
     "AcceptedGiftTypes",
+    "AreaPosition",
+    "TonNft",
+    "TonNftAttribute",
+    "TonWalletCard",
+    "TonWalletCardSticker",
     "Birthdate",
     "Birthday",
     "BotVerification",
@@ -115,6 +131,8 @@ __all__ = [
     "ChatReactions",
     "ChatSettings",
     "ChatShared",
+    "ShareTheme",
+    "ShareThemeBackdrop",
     "Dialog",
     "EmojiStatus",
     "Folder",
@@ -139,6 +157,10 @@ __all__ = [
     "RtmpUrl",
     "User",
     "UserRating",
+    "UserTonWalletAddress",
+    "TonWalletState",
+    "TonWalletOwnershipProofChallenge",
+    "TonWalletOwnershipProof",
     "UserShared",
     "Username",
     "UsersShared",

@@ -75,20 +75,27 @@ class TCPAbridgedO(TCP):
         await super().send(nonce)
 
     async def send(self, data: bytes, *args) -> None:
+        if len(data) > self.MAX_FRAME_SIZE:
+            msg = f"MTProto frame too large: {len(data)} bytes"
+            raise ValueError(msg)
+
         length = len(data) // 4
         data = (
             bytes([length]) if length <= 126 else b"\x7f" + length.to_bytes(3, "little")
         ) + data
-        # Offload AES to the shared crypto pool so the event loop stays free
-        # under multi-session upload load (ported from wzgram).
-        payload = await self.loop.run_in_executor(
-            self.crypto_executor,
-            aes.ctr256_encrypt,
-            data,
-            *self.encrypt,
-        )
 
-        await super().send(payload)
+        # CTR encryption advances the stream state, so encryption and the
+        # socket write must be one ordered critical section. Holding the write
+        # lock while the AES block runs in the executor prevents a later frame
+        # from overtaking an earlier encrypted frame.
+        async with self.lock:
+            payload = await self.loop.run_in_executor(
+                self.crypto_executor,
+                aes.ctr256_encrypt,
+                data,
+                *self.encrypt,
+            )
+            await self._send_unlocked(payload)
 
     async def recv(self, length: int = 0) -> bytes | None:
         length = await super().recv(1)
@@ -106,7 +113,12 @@ class TCPAbridgedO(TCP):
 
             length = aes.ctr256_decrypt(length, *self.decrypt)
 
-        data = await super().recv(int.from_bytes(length, "little") * 4)
+        frame_size = int.from_bytes(length, "little") * 4
+        if frame_size > self.MAX_FRAME_SIZE:
+            msg = f"MTProto frame too large: {frame_size} bytes"
+            raise OSError(msg)
+
+        data = await super().recv(frame_size)
 
         if data is None:
             return None

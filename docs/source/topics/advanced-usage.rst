@@ -122,3 +122,15 @@ So, every time you take a raw ID, make sure to translate it into the correct ID 
 high-level method.
 
 .. _Community: https://t.me/MayuriChan-Chat
+
+TON wallet operations
+---------------------
+
+TON wallet methods are user-account-only financial operations. Read-only
+methods such as ``get_ton_wallet_state`` are safe to call, but replacement or
+deletion methods can make existing wallet access unrecoverable if the caller
+has not independently preserved the correct private key material. Treat proofs,
+private keys, secret phrases, and cloud-password material as secrets: do not
+log them, commit them, or pass them through untrusted plugins. Test read-only
+calls first and require an explicit application-level confirmation before
+calling ``replace_ton_wallet`` or ``delete_ton_wallet``.

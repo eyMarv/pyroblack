@@ -53,13 +53,19 @@ class _MsgIdGenerator:
 
     @classmethod
     def sync(cls, server_msg_id: int, rejected: bool = False) -> None:
+        cls.sync_time(server_msg_id >> 32)
+
+        if rejected:
+            with cls._lock:
+                cls._last_msg_id = 0
+
+    @classmethod
+    def sync_time(cls, server_time: float) -> None:
+        """Synchronize the msg_id clock to an authoritative server timestamp."""
         with cls._lock:
             cls._base_wall = time.time()
             cls._base_mono = time.monotonic()
-            cls.time_offset = (server_msg_id >> 32) - cls._base_wall
-
-            if rejected:
-                cls._last_msg_id = 0
+            cls.time_offset = float(server_time) - cls._base_wall
 
         if abs(cls.time_offset) > 30:
             log.info(

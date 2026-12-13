@@ -174,4 +174,11 @@ class SendRichMessage:
                 client=self,
             )
 
-        return next(iter(await utils.parse_messages(client=self, messages=r)), None)
+        messages = await utils.parse_messages(
+            client=self,
+            messages=None,
+            business_connection_id=business_connection_id,
+            r=r,
+        )
+
+        return messages[0] if messages else None

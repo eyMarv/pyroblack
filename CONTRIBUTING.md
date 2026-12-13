@@ -87,15 +87,16 @@ git remote add upstream https://github.com/TelegramPlayGround/PyroTGFork
 pip install --force-reinstall .[dev]
 ```
 
-### Run tests
+### Validate changes
 
-All changes should be tested:
+All changes should be validated before submission:
 
 ```bash
-pytest tests
+python -m compileall -q pyrogram
+make verify-api
 ```
 
-Remember to write tests for your new features or modify the existing tests to cover your code changes. Testing is essential to ensure the quality and reliability of your code.
+Validate behavioral changes with focused live or local checks appropriate to the subsystem you modify.
 
 ### Docs
 
