@@ -504,7 +504,7 @@ class Chat(Object):
             last_name=user.last_name,
             photo=types.ChatPhoto._parse(client, user.photo, peer_id, user.access_hash),
             restrictions=types.List(
-                [types.Restriction._parse(r) for r in user.restriction_reason]
+                [types.Restriction._parse(r) for r in user.restriction_reason or []]
             )
             or None,
             dc_id=getattr(getattr(user, "photo", None), "dc_id", None),

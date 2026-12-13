@@ -26,6 +26,7 @@ import asyncio
 import base64
 import functools
 import hashlib
+import logging
 import os
 import re
 import struct
@@ -38,6 +39,25 @@ from types import SimpleNamespace
 import pyrogram
 from pyrogram import enums, raw, types
 from pyrogram.file_id import DOCUMENT_TYPES, PHOTO_TYPES, FileId, FileType
+from pyrogram.tasks import BackgroundTasks
+
+log = logging.getLogger(__name__)
+
+_background_tasks = BackgroundTasks("pyrogram")
+
+
+def run_in_background(
+    coro,
+    loop: asyncio.AbstractEventLoop | None = None,
+) -> asyncio.Task:
+    """Schedule fire-and-forget work with a strong reference and error logging.
+
+    ``asyncio`` only weakly references tasks, and silently dropped exceptions
+    are a common source of half-dead background state. Keep each task alive
+    until completion and always consume its exception.
+    """
+    return _background_tasks.create(coro, loop or get_event_loop())
+
 
 PyromodConfig = SimpleNamespace(
     timeout_handler=None,
@@ -139,9 +159,27 @@ def get_input_media_from_file_id(
     raise ValueError(msg)
 
 
+async def get_input_stargift(client, owned_gift_id: str) -> "raw.base.InputSavedStarGift":
+    if not isinstance(owned_gift_id, str):
+        msg = f"owned_gift_id has to be str, but {type(owned_gift_id)} was provided"
+        raise ValueError(msg)
+
+    saved_gift_match = client.SAVED_GIFT_RE.match(owned_gift_id)
+    slug_match = client.UPGRADED_GIFT_RE.match(owned_gift_id)
+
+    if saved_gift_match:
+        return raw.types.InputSavedStarGiftChat(
+            peer=await client.resolve_peer(int(saved_gift_match.group(1))),
+            saved_id=int(saved_gift_match.group(2)),
+        )
+    if slug_match:
+        return raw.types.InputSavedStarGiftSlug(slug=slug_match.group(1))
+    return raw.types.InputSavedStarGiftUser(msg_id=int(owned_gift_id))
+
+
 async def parse_messages(
     client,
-    messages: raw.types.messages.Messages,
+    messages: raw.types.messages.Messages | None,
     is_scheduled: bool = False,
     replies: int = 1,
     business_connection_id: str = "",
@@ -468,7 +506,7 @@ async def parse_text_entities(
 async def parse_deleted_messages(
     client, update, users, chats, **kwargs
 ) -> list[types.Message]:
-    messages = update.messages
+    messages = getattr(update, "messages", None) or update.ids
     channel_id = getattr(update, "channel_id", None)
     business_connection_id = getattr(update, "connection_id", None)
     raw_business_peer = getattr(update, "peer", None)

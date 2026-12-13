@@ -104,6 +104,9 @@ class Auth:
                 log.debug(
                     f"Server public key fingerprints: {res_pq.server_public_key_fingerprints}"
                 )
+                SecurityCheckMismatch.check(
+                    nonce == res_pq.nonce, "nonce == res_pq.nonce"
+                )
 
                 for i in res_pq.server_public_key_fingerprints:
                     if i in rsa.server_public_keys:
@@ -158,6 +161,22 @@ class Auth:
                     ),
                 )
 
+                if isinstance(server_dh_params, raw.types.ServerDHParamsFail):
+                    msg = "Server rejected DH parameters"
+                    raise SecurityCheckMismatch(msg)
+                SecurityCheckMismatch.check(
+                    isinstance(server_dh_params, raw.types.ServerDHParamsOk),
+                    "server_dh_params is server_DH_params_ok",
+                )
+                SecurityCheckMismatch.check(
+                    nonce == server_dh_params.nonce,
+                    "nonce == server_dh_params.nonce",
+                )
+                SecurityCheckMismatch.check(
+                    server_nonce == server_dh_params.server_nonce,
+                    "server_nonce == server_dh_params.server_nonce",
+                )
+
                 encrypted_answer = server_dh_params.encrypted_answer
 
                 server_nonce = server_nonce.to_bytes(16, "little", signed=True)
@@ -183,17 +202,61 @@ class Auth:
 
                 server_dh_inner_data = TLObject.read(BytesIO(answer))
 
-                log.debug("Done decrypting answer")
+                # Authenticate the decrypted DH payload before deriving or
+                # accepting any key material from it.
+                SecurityCheckMismatch.check(
+                    isinstance(server_dh_inner_data, raw.types.ServerDHInnerData),
+                    "decrypted answer is server_DH_inner_data",
+                )
+                SecurityCheckMismatch.check(
+                    nonce == server_dh_inner_data.nonce,
+                    "nonce == server_dh_inner_data.nonce",
+                )
+                SecurityCheckMismatch.check(
+                    server_nonce == server_dh_inner_data.server_nonce,
+                    "server_nonce == server_dh_inner_data.server_nonce",
+                )
+                SecurityCheckMismatch.check(
+                    answer_with_hash[:20] == sha1(server_dh_inner_data.write()).digest(),
+                    "answer_with_hash[:20] == sha1(server_dh_inner_data.write()).digest()",
+                )
 
                 dh_prime = int.from_bytes(server_dh_inner_data.dh_prime, "big")
+                g = server_dh_inner_data.g
+                g_a = int.from_bytes(server_dh_inner_data.g_a, "big")
+                SecurityCheckMismatch.check(
+                    dh_prime == prime.CURRENT_DH_PRIME,
+                    "dh_prime == prime.CURRENT_DH_PRIME",
+                )
+                SecurityCheckMismatch.check(
+                    1 < g < dh_prime - 1, "1 < g < dh_prime - 1"
+                )
+                SecurityCheckMismatch.check(
+                    1 < g_a < dh_prime - 1, "1 < g_a < dh_prime - 1"
+                )
+                SecurityCheckMismatch.check(
+                    2 ** (2048 - 64) < g_a < dh_prime - 2 ** (2048 - 64),
+                    "2 ** (2048 - 64) < g_a < dh_prime - 2 ** (2048 - 64)",
+                )
+
+                log.debug("Done decrypting and validating answer")
+
                 delta_time = server_dh_inner_data.server_time - time.time()
+                MsgId.sync_time(server_dh_inner_data.server_time)
 
                 log.debug(f"Delta time: {round(delta_time, 3)}")
 
                 # Step 6
-                g = server_dh_inner_data.g
                 b = int.from_bytes(urandom(256), "big")
-                g_b = pow(g, b, dh_prime).to_bytes(256, "big")
+                g_b_int = pow(g, b, dh_prime)
+                SecurityCheckMismatch.check(
+                    1 < g_b_int < dh_prime - 1, "1 < g_b < dh_prime - 1"
+                )
+                SecurityCheckMismatch.check(
+                    2 ** (2048 - 64) < g_b_int < dh_prime - 2 ** (2048 - 64),
+                    "2 ** (2048 - 64) < g_b < dh_prime - 2 ** (2048 - 64)",
+                )
+                g_b = g_b_int.to_bytes(256, "big")
 
                 retry_id = 0
 
@@ -220,11 +283,15 @@ class Auth:
                     ),
                 )
 
-                # TODO: Handle "auth_key_aux_hash" if the previous step fails
-
-                # Step 7; Step 8
-                g_a = int.from_bytes(server_dh_inner_data.g_a, "big")
+                # Step 7; Step 8. g_a was already range-checked before use.
                 auth_key = pow(g_a, b, dh_prime).to_bytes(256, "big")
+                self._check_dh_answer(
+                    set_client_dh_params_answer,
+                    new_nonce,
+                    auth_key,
+                    nonce=nonce,
+                    server_nonce=server_nonce,
+                )
                 server_nonce = server_nonce.to_bytes(16, "little", signed=True)
 
                 # TODO: Handle errors
@@ -302,6 +369,11 @@ class Auth:
                 log.info(
                     f"Done auth key exchange: {set_client_dh_params_answer.__class__.__name__}"
                 )
+            except SecurityCheckMismatch:
+                # A tampered or inconsistent handshake must fail closed. Retrying
+                # until a later attempt happens to pass would hide the attack or
+                # implementation error that caused the mismatch.
+                raise
             except Exception as e:
                 log.info("Retrying due to %s: %s", type(e).__name__, e)
 
@@ -316,3 +388,44 @@ class Auth:
                 return auth_key
             finally:
                 await self.connection.close()
+
+    @staticmethod
+    def _check_dh_answer(
+        answer,
+        new_nonce: bytes,
+        auth_key: bytes,
+        *,
+        nonce: int | None = None,
+        server_nonce: int | None = None,
+    ) -> None:
+        """Require a dh_gen_ok bound to the exact generated auth key."""
+        if isinstance(answer, raw.types.DhGenRetry):
+            msg = "DH generation requires retry (new_nonce_hash2 mismatch)"
+            raise SecurityCheckMismatch(msg)
+        if isinstance(answer, raw.types.DhGenFail):
+            msg = "DH generation failed (new_nonce_hash3 mismatch)"
+            raise SecurityCheckMismatch(msg)
+        SecurityCheckMismatch.check(
+            isinstance(answer, raw.types.DhGenOk),
+            "set_client_DH_params returned dh_gen_ok",
+        )
+        if nonce is not None:
+            SecurityCheckMismatch.check(
+                answer.nonce == nonce, "dh_gen_ok nonce matches request"
+            )
+        if server_nonce is not None:
+            SecurityCheckMismatch.check(
+                answer.server_nonce == server_nonce,
+                "dh_gen_ok server_nonce matches request",
+            )
+
+        auth_key_aux_hash = sha1(auth_key).digest()[:8]
+        expected_hash = int.from_bytes(
+            sha1(new_nonce + b"\x01" + auth_key_aux_hash).digest()[4:20],
+            "little",
+            signed=True,
+        )
+        SecurityCheckMismatch.check(
+            answer.new_nonce_hash1 == expected_hash,
+            "new_nonce_hash1 matches the generated auth key",
+        )

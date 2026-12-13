@@ -68,3 +68,27 @@ async def get_session(client: "pyrogram.Client", dc_id: int):
             raise AuthBytesInvalid
 
         return session
+
+
+async def invoke_inline(
+    client: "pyrogram.Client",
+    dc_id: int,
+    query: "raw.core.TLObject",
+    business_connection_id: str | None = None,
+):
+    session = await get_session(client, dc_id)
+
+    if session is client:
+        return await client.invoke(
+            query,
+            sleep_threshold=client.sleep_threshold,
+            business_connection_id=business_connection_id,
+        )
+
+    if business_connection_id:
+        query = raw.functions.InvokeWithBusinessConnection(
+            connection_id=business_connection_id,
+            query=query,
+        )
+
+    return await session.invoke(query, sleep_threshold=client.sleep_threshold)

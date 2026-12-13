@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 from pyrogram import enums, raw, types
 from pyrogram.types.object import Object
 
@@ -125,11 +127,65 @@ class KeyboardButton(Object):
                 icon_custom_emoji_id = str(raw_style.icon)
 
         if isinstance(b, raw.types.KeyboardButton):
-            return KeyboardButton(
-                text=b.text,
-                style=button_style,
-                icon_custom_emoji_id=icon_custom_emoji_id,
-            )
+            button_type = b.type
+            if isinstance(button_type, raw.types.ButtonTypeDefault):
+                return KeyboardButton(
+                    text=b.text,
+                    style=button_style,
+                    icon_custom_emoji_id=icon_custom_emoji_id,
+                )
+            if isinstance(button_type, raw.types.ButtonTypeRequestPhone):
+                return KeyboardButton(
+                    text=b.text,
+                    request_contact=True,
+                    style=button_style,
+                    icon_custom_emoji_id=icon_custom_emoji_id,
+                )
+            if isinstance(button_type, raw.types.ButtonTypeRequestGeoLocation):
+                return KeyboardButton(
+                    text=b.text,
+                    request_location=True,
+                    style=button_style,
+                    icon_custom_emoji_id=icon_custom_emoji_id,
+                )
+            if isinstance(button_type, raw.types.ButtonTypeRequestPoll):
+                return KeyboardButton(
+                    text=b.text,
+                    request_poll=types.KeyboardButtonPollType(
+                        type=enums.PollType.QUIZ
+                        if button_type.quiz
+                        else enums.PollType.REGULAR,
+                    ),
+                    style=button_style,
+                    icon_custom_emoji_id=icon_custom_emoji_id,
+                )
+            if isinstance(button_type, raw.types.ButtonTypeSimpleWebView):
+                return KeyboardButton(
+                    text=b.text,
+                    web_app=types.WebAppInfo(url=button_type.url),
+                    style=button_style,
+                    icon_custom_emoji_id=icon_custom_emoji_id,
+                )
+            if isinstance(
+                button_type,
+                (
+                    raw.types.ButtonTypeRequestPeer,
+                    raw.types.InputButtonTypeRequestPeer,
+                ),
+            ):
+                # Reuse the legacy peer-button parser below by presenting the
+                # nested Layer 234 type with the flat shape it expects.
+                b = SimpleNamespace(
+                    text=b.text,
+                    peer_type=button_type.peer_type,
+                    button_id=button_type.button_id,
+                    max_quantity=button_type.max_quantity,
+                    name_requested=getattr(button_type, "name_requested", None),
+                    username_requested=getattr(
+                        button_type, "username_requested", None
+                    ),
+                    photo_requested=getattr(button_type, "photo_requested", None),
+                )
 
         if isinstance(b, raw.types.KeyboardButtonRequestPhone):
             return KeyboardButton(
@@ -248,6 +304,7 @@ class KeyboardButton(Object):
         if isinstance(self, str):
             return raw.types.KeyboardButton(
                 text=self,
+                type=raw.types.ButtonTypeDefault(),
             )
 
         raw_style = raw.types.KeyboardButtonStyle(
@@ -258,39 +315,45 @@ class KeyboardButton(Object):
         )
 
         if self.request_contact:
-            return raw.types.KeyboardButtonRequestPhone(
+            return raw.types.KeyboardButton(
                 text=self.text,
+                type=raw.types.ButtonTypeRequestPhone(),
                 style=raw_style,
             )
         if self.request_location:
-            return raw.types.KeyboardButtonRequestGeoLocation(
+            return raw.types.KeyboardButton(
                 text=self.text,
+                type=raw.types.ButtonTypeRequestGeoLocation(),
                 style=raw_style,
             )
         if self.request_poll:
-            return raw.types.KeyboardButtonRequestPoll(
+            return raw.types.KeyboardButton(
                 text=self.text,
-                quiz=self.request_poll.type == enums.PollType.QUIZ,
+                type=raw.types.ButtonTypeRequestPoll(
+                    quiz=self.request_poll.type == enums.PollType.QUIZ,
+                ),
                 style=raw_style,
             )
         if self.web_app:
-            return raw.types.KeyboardButtonSimpleWebView(
+            return raw.types.KeyboardButton(
                 text=self.text,
-                url=self.web_app.url,
+                type=raw.types.ButtonTypeSimpleWebView(url=self.web_app.url),
                 style=raw_style,
             )
         if self.request_users:
-            return raw.types.InputKeyboardButtonRequestPeer(
-                name_requested=self.request_users.request_name,
-                username_requested=self.request_users.request_username,
-                photo_requested=self.request_users.request_photo,
+            return raw.types.KeyboardButton(
                 text=self.text,
-                button_id=self.request_users.request_id,
-                peer_type=raw.types.RequestPeerTypeUser(
-                    bot=self.request_users.user_is_bot,
-                    premium=self.request_users.user_is_premium,
+                type=raw.types.InputButtonTypeRequestPeer(
+                    name_requested=self.request_users.request_name,
+                    username_requested=self.request_users.request_username,
+                    photo_requested=self.request_users.request_photo,
+                    button_id=self.request_users.request_id,
+                    peer_type=raw.types.RequestPeerTypeUser(
+                        bot=self.request_users.user_is_bot,
+                        premium=self.request_users.user_is_premium,
+                    ),
+                    max_quantity=self.request_users.max_quantity,
                 ),
-                max_quantity=self.request_users.max_quantity,
                 style=raw_style,
             )
 
@@ -306,51 +369,58 @@ class KeyboardButton(Object):
                 else None
             )
             if self.request_chat.chat_is_channel:
-                return raw.types.InputKeyboardButtonRequestPeer(
+                return raw.types.KeyboardButton(
+                    text=self.text,
+                    type=raw.types.InputButtonTypeRequestPeer(
+                        name_requested=self.request_chat.request_title,
+                        username_requested=self.request_chat.request_username,
+                        photo_requested=self.request_chat.request_photo,
+                        button_id=self.request_chat.request_id,
+                        peer_type=raw.types.RequestPeerTypeBroadcast(
+                            creator=self.request_chat.chat_is_created,
+                            has_username=self.request_chat.chat_has_username,
+                            user_admin_rights=user_admin_rights,
+                            bot_admin_rights=bot_admin_rights,
+                        ),
+                        max_quantity=1,
+                    ),
+                    style=raw_style,
+                )
+            return raw.types.KeyboardButton(
+                text=self.text,
+                type=raw.types.InputButtonTypeRequestPeer(
                     name_requested=self.request_chat.request_title,
                     username_requested=self.request_chat.request_username,
                     photo_requested=self.request_chat.request_photo,
-                    text=self.text,
                     button_id=self.request_chat.request_id,
-                    peer_type=raw.types.RequestPeerTypeBroadcast(
+                    peer_type=raw.types.RequestPeerTypeChat(
                         creator=self.request_chat.chat_is_created,
+                        bot_participant=self.request_chat.bot_is_member,
                         has_username=self.request_chat.chat_has_username,
+                        forum=self.request_chat.chat_is_forum,
                         user_admin_rights=user_admin_rights,
                         bot_admin_rights=bot_admin_rights,
                     ),
                     max_quantity=1,
-                    style=raw_style,
-                )
-            return raw.types.InputKeyboardButtonRequestPeer(
-                name_requested=self.request_chat.request_title,
-                username_requested=self.request_chat.request_username,
-                photo_requested=self.request_chat.request_photo,
-                text=self.text,
-                button_id=self.request_chat.request_id,
-                peer_type=raw.types.RequestPeerTypeChat(
-                    creator=self.request_chat.chat_is_created,
-                    bot_participant=self.request_chat.bot_is_member,
-                    has_username=self.request_chat.chat_has_username,
-                    forum=self.request_chat.chat_is_forum,
-                    user_admin_rights=user_admin_rights,
-                    bot_admin_rights=bot_admin_rights,
                 ),
-                max_quantity=1,
                 style=raw_style,
             )
         if self.request_managed_bot:
-            return raw.types.InputKeyboardButtonRequestPeer(
-                max_quantity=1,
-                style=raw_style,
+            return raw.types.KeyboardButton(
                 text=self.text,
-                button_id=self.request_managed_bot.request_id,
-                peer_type=raw.types.RequestPeerTypeCreateBot(
-                    bot_managed=True,
-                    suggested_name=self.request_managed_bot.suggested_name,
-                    suggested_username=self.request_managed_bot.suggested_username,
+                type=raw.types.InputButtonTypeRequestPeer(
+                    max_quantity=1,
+                    button_id=self.request_managed_bot.request_id,
+                    peer_type=raw.types.RequestPeerTypeCreateBot(
+                        bot_managed=True,
+                        suggested_name=self.request_managed_bot.suggested_name,
+                        suggested_username=self.request_managed_bot.suggested_username,
+                    ),
                 ),
+                style=raw_style,
             )
         return raw.types.KeyboardButton(
             text=self.text,
+            type=raw.types.ButtonTypeDefault(),
             style=raw_style,
         )

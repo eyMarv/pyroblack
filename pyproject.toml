@@ -6,7 +6,7 @@ authors = [{ name = "eyMarv", email = "eyMarv07@gmail.com" }]
 dependencies = ["aiosqlite-black>=0.21.0", "pyaes==1.6.1", "pysocks==1.7.1", "pymediainfo-pyroblack>=6.1.1,<7.0.0"]
 readme = "README.md"
 license = "LGPL-3.0-or-later"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
@@ -15,7 +15,6 @@ classifiers = [
     "Operating System :: OS Independent",
     "Programming Language :: Python",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -54,7 +53,7 @@ allow-direct-references = true
 
 [tool.hatch.build]
 include = ["pyrogram/py.typed"]
-exclude = ["tests", "docs", "requirements.lock", "requirements-dev.lock", ".github", ".gitignore"]
+exclude = ["docs", "requirements.lock", "requirements-dev.lock", ".github", ".gitignore"]
 
 [tool.hatch.build.targets.sdist]
 include = [
@@ -64,7 +63,6 @@ include = [
 exclude = [
     ".github/",
     "docs/",
-    "tests/",
     ".editorconfig",
     ".gitignore",
     ".pre-commit-config.yaml",
@@ -83,9 +81,6 @@ packages = ["pyrogram"]
 dev = [
     "keyring<=25.1.0",
     "hatch<=1.7.0",
-    "pytest<=7.4.3",
-    "pytest-asyncio<=0.21.1",
-    "pytest-cov<=4.1.0",
     "twine<=4.0.2"
 ]
 
@@ -96,6 +91,19 @@ docs = [
     "sphinx-copybutton<=0.5.2",
     "pygments<=2.17.2",
     "sphinx-llms-txt==0.7.1",
+]
+
+redis = [
+    "redis>=5.0.0",
+]
+
+mongo = [
+    "motor>=3.3.0",
+]
+
+warp = [
+    # Opt-in alternative native backend selectable with PYROBLACK_CRYPTO_BACKEND=warpcrypto.
+    "warpcrypto>=2.1.0",
 ]
 
 fast = [

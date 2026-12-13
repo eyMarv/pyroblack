@@ -22,8 +22,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
-import inspect
+import contextlib
 import logging
 import sqlite3
 import struct
@@ -33,12 +34,17 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from pyrogram import raw, utils
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
 
-from .storage import Storage
+from pyrogram import raw, utils
+from pyrogram.errors import StorageLockConflictError
+
+from .storage import MISSING as _MISSING, Storage
 
 log = logging.getLogger(__name__)
-
 
 # language=SQLite
 SCHEMA = """
@@ -50,7 +56,9 @@ CREATE TABLE sessions
     auth_key  BLOB,
     date      INTEGER NOT NULL,
     user_id   INTEGER,
-    is_bot    INTEGER
+    is_bot    INTEGER,
+    server_address TEXT,
+    port      INTEGER
 );
 
 CREATE TABLE peers
@@ -139,7 +147,7 @@ def get_input_peer(peer_id: int, access_hash: int, peer_type: str):
 
 
 class SQLiteStorage(Storage):
-    VERSION = 6
+    VERSION = 7
     USERNAME_TTL = 8 * 60 * 60
     FILE_EXTENSION = ".session"
 
@@ -159,8 +167,12 @@ class SQLiteStorage(Storage):
         super().__init__(name)
 
         self._executor = None
-        self.loop = utils.get_event_loop()
+        self._loop = None
+        self._lock_file = None
         self.conn = None  # type: sqlite3.Connection | None
+        self._cache_write_ops = []
+        self._cache_flush_task = None
+        self.CACHE_WRITE_BATCH_INTERVAL = 0.1
 
         self.session_string = (
             session_string.strip()
@@ -181,6 +193,26 @@ class SQLiteStorage(Storage):
         if self._executor is None:
             self._executor = ThreadPoolExecutor(1)
         return self._executor
+
+
+    @property
+    def loop(self):
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            if self._loop is None:
+                self._loop = utils.get_event_loop()
+            return self._loop
+
+        if self._loop is running:
+            return running
+
+        if self._loop is not None and self._loop.is_running():
+            msg = "Storage is bound to a different running event loop"
+            raise RuntimeError(msg)
+
+        self._loop = running
+        return running
 
     def _vacuum(self) -> None:
         with self.conn:
@@ -313,6 +345,15 @@ CREATE TABLE IF NOT EXISTS update_state
                 "CREATE INDEX IF NOT EXISTS idx_usernames_username ON usernames (username)",
             )
 
+    def _update_from_six_impl(self) -> None:
+        # v6 -> v7: persist the endpoint selected for the primary session.
+        with self.conn:
+            cols = set(self._column_names("sessions"))
+            if "server_address" not in cols:
+                self.conn.execute("ALTER TABLE sessions ADD server_address TEXT")
+            if "port" not in cols:
+                self.conn.execute("ALTER TABLE sessions ADD port INTEGER")
+
     async def update(self) -> None:
         version = await self.version()
 
@@ -348,6 +389,10 @@ CREATE TABLE IF NOT EXISTS update_state
             await self.loop.run_in_executor(self.executor, self._update_from_five_impl)
             version += 1
 
+        if version == 6:
+            await self.loop.run_in_executor(self.executor, self._update_from_six_impl)
+            version += 1
+
         # Final safety net: if a session was already at VERSION (or jumped
         # through IF NOT EXISTS paths), still normalize usernames for 2.7.x files.
         if version >= self.VERSION:
@@ -361,6 +406,41 @@ CREATE TABLE IF NOT EXISTS update_state
     def _migrate_usernames_table_locked(self) -> None:
         with self.conn:
             self._migrate_usernames_table()
+
+    def _acquire_process_lock_impl(self, path) -> None:
+        """Take a fail-fast cross-process advisory lock for a file session."""
+        if fcntl is None:
+            log.warning(
+                "Cross-process session locking is unavailable on this platform"
+            )
+            return
+
+        lock_path = str(path) + ".lock"
+        lock_file = open(lock_path, "a+b")
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as e:
+            lock_file.close()
+            msg = (
+                f"Session file {path} is already in use by another process "
+                f"(lock: {lock_path})"
+            )
+            raise StorageLockConflictError(msg) from e
+
+        self._lock_file = lock_file
+
+    def _close_impl(self) -> None:
+        if self.conn is not None:
+            self.conn.close()
+            self.conn = None
+
+        if self._lock_file is not None:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(self._lock_file.fileno(), fcntl.LOCK_UN)
+            finally:
+                self._lock_file.close()
+                self._lock_file = None
 
     def _connect_impl(self, path) -> None:
         self.conn = sqlite3.connect(str(path), timeout=1, check_same_thread=False)
@@ -383,8 +463,8 @@ CREATE TABLE IF NOT EXISTS update_state
             )
 
             self.conn.execute(
-                "INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (2, None, None, None, 0, None, None),
+                "INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (2, None, None, None, 0, None, None, None, None),
             )
 
     async def _unpack_if_session_string(self) -> None:
@@ -461,7 +541,17 @@ CREATE TABLE IF NOT EXISTS update_state
         path = self.database
         file_exists = isinstance(path, Path) and path.is_file()
 
-        self.executor.submit(self._connect_impl, path).result()
+        try:
+            await self.loop.run_in_executor(
+                self.executor, self._acquire_process_lock_impl, path
+            )
+            await self.loop.run_in_executor(self.executor, self._connect_impl, path)
+        except Exception:
+            with contextlib.suppress(Exception):
+                await self.loop.run_in_executor(self.executor, self._close_impl)
+            self.executor.shutdown()
+            self._executor = None
+            raise
 
         if not file_exists:
             await self.create()
@@ -470,76 +560,141 @@ CREATE TABLE IF NOT EXISTS update_state
 
         await self._unpack_if_session_string()
 
-        await self.loop.run_in_executor(self.executor, self._vacuum)
-
     async def save(self) -> None:
         await self.date(int(time.time()))
         await self.loop.run_in_executor(self.executor, self.conn.commit)
 
     async def close(self) -> None:
-        await self.loop.run_in_executor(self.executor, self.conn.close)
+        if self._cache_flush_task is not None and not self._cache_flush_task.done():
+            # The delay is bounded to CACHE_WRITE_BATCH_INTERVAL. Cancelling it
+            # could lose a batch that had already been popped for the executor,
+            # so close simply rides out the short delay and then flushes any
+            # writes that raced it.
+            await self._cache_flush_task
+        await self.flush_cache_writes()
+
+        if self.conn is not None or self._lock_file is not None:
+            await self.loop.run_in_executor(self.executor, self._close_impl)
         self.executor.shutdown()
         self._executor = None
 
     async def delete(self) -> None:
         if not self.in_memory:
+            if self.conn is not None or self._lock_file is not None:
+                await self.close()
             Path(self.database).unlink()
+            with contextlib.suppress(FileNotFoundError):
+                Path(str(self.database) + ".lock").unlink()
+
+    def _update_peers_sql(self, peers) -> None:
+        peers_data = []
+        usernames_data = []
+        ids_to_delete = []
+        for id, access_hash, type, usernames, phone_number in peers:
+            ids_to_delete.append((id,))
+            peers_data.append((id, access_hash, type, phone_number))
+
+            if usernames:
+                usernames_data.extend([(id, username) for username in usernames])
+
+        self.conn.executemany(
+            "REPLACE INTO peers (id, access_hash, type, phone_number) VALUES (?, ?, ?, ?)",
+            peers_data,
+        )
+
+        self.conn.executemany(
+            "DELETE FROM usernames WHERE id = ?",
+            ids_to_delete,
+        )
+
+        if usernames_data:
+            self.conn.executemany(
+                "REPLACE INTO usernames (id, username) VALUES (?, ?)",
+                usernames_data,
+            )
 
     def _update_peers_impl(self, peers) -> None:
         with self.conn:
-            peers_data = []
-            usernames_data = []
-            ids_to_delete = []
-            for id, access_hash, type, usernames, phone_number in peers:
-                ids_to_delete.append((id,))
-                peers_data.append((id, access_hash, type, phone_number))
+            self._update_peers_sql(peers)
 
-                if usernames:
-                    usernames_data.extend([(id, username) for username in usernames])
+    async def _queue_cache_write(self, kind: str, payload) -> None:
+        """Queue a loss-tolerant cache write for one batched transaction.
 
-            self.conn.executemany(
-                "REPLACE INTO peers (id, access_hash, type, phone_number) VALUES (?, ?, ?, ?)",
-                peers_data,
+        Peer/username cache writes are rebuildable, so they may wait briefly to
+        coalesce. Auth keys, endpoint state and update state deliberately do not
+        use this path: those writes remain immediate because their crash window
+        affects correctness rather than cache freshness.
+        """
+        future = self.loop.create_future()
+        self._cache_write_ops.append((kind, payload, future))
+
+        if self._cache_flush_task is None or self._cache_flush_task.done():
+            self._cache_flush_task = self.loop.create_task(
+                self._flush_cache_writes_later()
             )
 
-            self.conn.executemany(
-                "DELETE FROM usernames WHERE id = ?",
-                ids_to_delete,
-            )
+        await future
 
-            if usernames_data:
-                self.conn.executemany(
-                    "REPLACE INTO usernames (id, username) VALUES (?, ?)",
-                    usernames_data,
+    async def _flush_cache_writes_later(self) -> None:
+        await asyncio.sleep(self.CACHE_WRITE_BATCH_INTERVAL)
+        await self.flush_cache_writes()
+
+    def _flush_cache_writes_impl(self, ops) -> None:
+        with self.conn:
+            for kind, payload, _future in ops:
+                if kind == "peers":
+                    self._update_peers_sql(payload)
+                elif kind == "usernames":
+                    self._update_usernames_sql(payload)
+                else:
+                    msg = f"Unknown cache write kind: {kind}"
+                    raise ValueError(msg)
+
+    async def flush_cache_writes(self) -> None:
+        """Flush queued peer/username writes, preserving their original order."""
+        while self._cache_write_ops:
+            ops = self._cache_write_ops
+            self._cache_write_ops = []
+            try:
+                await self.loop.run_in_executor(
+                    self.executor, self._flush_cache_writes_impl, ops
                 )
+            except Exception as e:
+                for _kind, _payload, future in ops:
+                    if not future.done():
+                        future.set_exception(e)
+                raise
+
+            for _kind, _payload, future in ops:
+                if not future.done():
+                    future.set_result(None)
 
     async def update_peers(self, peers: list[tuple[int, int, str, list[str], str]]):
-        return await self.loop.run_in_executor(
-            self.executor, self._update_peers_impl, peers
+        return await self._queue_cache_write("peers", peers)
+
+    def _update_usernames_sql(self, usernames: list[tuple[int, list[str]]]) -> None:
+        self.conn.executemany(
+            "DELETE FROM usernames WHERE id = ?", [(id,) for id, _ in usernames]
+        )
+
+        self.conn.executemany(
+            "REPLACE INTO usernames (id, username) VALUES (?, ?)",
+            [
+                (id, username)
+                for id, usernames in usernames
+                for username in usernames
+            ],
         )
 
     def _update_usernames_impl(self, usernames: list[tuple[int, list[str]]]) -> None:
         with self.conn:
-            self.conn.executemany(
-                "DELETE FROM usernames WHERE id = ?", [(id,) for id, _ in usernames]
-            )
-
-            self.conn.executemany(
-                "REPLACE INTO usernames (id, username) VALUES (?, ?)",
-                [
-                    (id, username)
-                    for id, usernames in usernames
-                    for username in usernames
-                ],
-            )
+            self._update_usernames_sql(usernames)
 
     async def update_usernames(self, usernames: list[tuple[int, list[str]]]):
-        return await self.loop.run_in_executor(
-            self.executor, self._update_usernames_impl, usernames
-        )
+        return await self._queue_cache_write("usernames", usernames)
 
-    def _update_state_impl(self, value: tuple[int, int, int, int, int] = object):
-        if value == object:
+    def _update_state_impl(self, value: tuple[int, int, int, int, int] = _MISSING):
+        if value is _MISSING:
             return self.conn.execute(
                 "SELECT id, pts, qts, date, seq FROM update_state ORDER BY date ASC",
             ).fetchall()
@@ -551,13 +706,24 @@ CREATE TABLE IF NOT EXISTS update_state
                 )
             else:
                 self.conn.execute(
-                    "REPLACE INTO update_state (id, pts, qts, date, seq)"
-                    "VALUES (?, ?, ?, ?, ?)",
+                    "INSERT INTO update_state (id, pts, qts, date, seq) "
+                    "VALUES (?, ?, ?, ?, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET "
+                    "pts = CASE "
+                    "WHEN excluded.pts IS NULL THEN pts "
+                    "WHEN pts IS NULL OR excluded.pts > pts THEN excluded.pts "
+                    "ELSE pts END, "
+                    "qts = CASE "
+                    "WHEN excluded.qts IS NULL THEN qts "
+                    "WHEN qts IS NULL OR excluded.qts > qts THEN excluded.qts "
+                    "ELSE qts END, "
+                    "date = COALESCE(excluded.date, date), "
+                    "seq = COALESCE(excluded.seq, seq)",
                     value,
                 )
         return None
 
-    async def update_state(self, value: tuple[int, int, int, int, int] = object):
+    async def update_state(self, value: tuple[int, int, int, int, int] = _MISSING):
         return await self.loop.run_in_executor(
             self.executor, self._update_state_impl, value
         )
@@ -627,30 +793,24 @@ CREATE TABLE IF NOT EXISTS update_state
         with self.conn:
             return self.conn.execute(f"SELECT {attr} FROM sessions").fetchone()[0]
 
-    # async def _get(self, attr: str):
-    #     return await self.loop.run_in_executor(self.executor, self._get_impl, attr)
-
-    async def _get(self):
-        attr = inspect.stack()[2].function
+    async def _get(self, attr: str):
         return await self.loop.run_in_executor(self.executor, self._get_impl, attr)
 
-    def _set_impl(self, attr: str, value: any):
+    def _set_impl(self, attr: str, value: Any):
         with self.conn:
             return self.conn.execute(f"UPDATE sessions SET {attr} = ?", (value,))
 
-    # async def _set(self, attr: str, value: Any):
-    #     return await self.loop.run_in_executor(self.executor, self._set_impl, attr, value)
-
-    async def _set(self, value: Any):
-        attr = inspect.stack()[2].function
-
+    async def _set(self, attr: str, value: Any):
         return await self.loop.run_in_executor(
             self.executor, self._set_impl, attr, value
         )
 
-    async def _accessor(self, value: Any = object):
-        # return await self._get(attr) if value == object else await self._set(attr, value)
-        return await self._get() if value == object else await self._set(value)
+    async def _accessor(self, attr: str, value: Any = _MISSING):
+        return (
+            await self._get(attr)
+            if value is _MISSING
+            else await self._set(attr, value)
+        )
 
     def _get_version_impl(self):
         with self.conn:
@@ -660,29 +820,35 @@ CREATE TABLE IF NOT EXISTS update_state
         with self.conn:
             return self.conn.execute("UPDATE version SET number = ?", (value,))
 
-    async def dc_id(self, value: int = object):
-        return await self._accessor(value)
+    async def dc_id(self, value: int = _MISSING):
+        return await self._accessor("dc_id", value)
 
-    async def api_id(self, value: int = object):
-        return await self._accessor(value)
+    async def api_id(self, value: int = _MISSING):
+        return await self._accessor("api_id", value)
 
-    async def test_mode(self, value: bool = object):
-        return await self._accessor(value)
+    async def test_mode(self, value: bool = _MISSING):
+        return await self._accessor("test_mode", value)
 
-    async def auth_key(self, value: bytes = object):
-        return await self._accessor(value)
+    async def auth_key(self, value: bytes = _MISSING):
+        return await self._accessor("auth_key", value)
 
-    async def date(self, value: int = object):
-        return await self._accessor(value)
+    async def date(self, value: int = _MISSING):
+        return await self._accessor("date", value)
 
-    async def user_id(self, value: int = object):
-        return await self._accessor(value)
+    async def user_id(self, value: int = _MISSING):
+        return await self._accessor("user_id", value)
 
-    async def is_bot(self, value: bool = object):
-        return await self._accessor(value)
+    async def is_bot(self, value: bool = _MISSING):
+        return await self._accessor("is_bot", value)
 
-    async def version(self, value: int = object):
-        if value == object:
+    async def server_address(self, value: str = _MISSING):
+        return await self._accessor("server_address", value)
+
+    async def port(self, value: int = _MISSING):
+        return await self._accessor("port", value)
+
+    async def version(self, value: int = _MISSING):
+        if value is _MISSING:
             return await self.loop.run_in_executor(
                 self.executor, self._get_version_impl
             )

@@ -31,6 +31,7 @@ deserialization on the event loop.
 """
 
 import logging
+import os
 from hashlib import sha256
 from io import BytesIO
 from os import urandom
@@ -47,13 +48,37 @@ log = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 _native = None
 
-try:
-    import tgcrypto as _native  # type: ignore
+_requested_backend = os.environ.get("PYROBLACK_CRYPTO_BACKEND", "auto").strip().lower()
+_native_errors = []
 
-    if not (hasattr(_native, "pack_message") and hasattr(_native, "unpack_message")):
+if _requested_backend in ("warpcrypto", "warp"):
+    try:
+        import warpcrypto as _native  # type: ignore
+    except ImportError as e:
         _native = None
-except ImportError:
+        _native_errors.append(e)
+elif _requested_backend in ("pyaes", "python", "pure-python"):
     _native = None
+else:
+    try:
+        import tgcrypto as _native  # type: ignore
+    except ImportError as e:
+        _native = None
+        _native_errors.append(e)
+        if _requested_backend in ("auto", ""):
+            try:
+                import warpcrypto as _native  # type: ignore
+            except ImportError:
+                _native = None
+
+if _native is not None and not (
+    hasattr(_native, "pack_message") and hasattr(_native, "unpack_message")
+):
+    _native = None
+
+if _requested_backend in ("warpcrypto", "warp") and _native is None:
+    msg = "PYROBLACK_CRYPTO_BACKEND=warpcrypto but warpcrypto is not installed"
+    raise ImportError(msg)
 
 _HAS_NATIVE_MTPROTO = _native is not None
 
@@ -62,7 +87,7 @@ _HAS_NATIVE_MTPROTO = _native is not None
 HAS_NATIVE_MTPROTO = _HAS_NATIVE_MTPROTO
 
 if _HAS_NATIVE_MTPROTO:
-    log.info("Using native MTProto pack/unpack via TgCrypto-pyroblack")
+    log.info("Using native MTProto pack/unpack via %s", _native.__name__)
 else:
     log.debug(
         "Native MTProto pack/unpack unavailable "

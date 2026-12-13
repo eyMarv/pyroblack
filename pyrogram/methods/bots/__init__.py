@@ -60,8 +60,10 @@ from .set_chat_menu_button import SetChatMenuButton
 from .set_game_score import SetGameScore
 from .set_managed_bot_access_settings import SetManagedBotAccessSettings
 
+from .answer_widget_query import AnswerWidgetQuery
 
 class Bots(
+    AnswerWidgetQuery,
     AnswerCallbackQuery,
     AnswerInlineQuery,
     AnswerWebAppQuery,

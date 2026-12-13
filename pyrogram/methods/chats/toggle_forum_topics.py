@@ -31,6 +31,8 @@ class ToggleForumTopics:
         self: pyrogram.Client,
         chat_id: int | str,
         enabled: bool = False,
+        tabs: bool = False,
+        sidebar: bool = False,
     ) -> bool:
         """Enable or disable forum functionality in a supergroup.
 
@@ -43,6 +45,12 @@ class ToggleForumTopics:
 
             enabled (``bool``):
                 The new status. Pass True to enable forum topics.
+
+            tabs (``bool``):
+                Pass True to show topics as tabs.
+
+            sidebar (``bool``):
+                Pass True to show topics in the sidebar.
 
         Returns
         -------
@@ -63,6 +71,8 @@ class ToggleForumTopics:
                 raw.functions.channels.ToggleForum(
                     channel=await self.resolve_peer(chat_id),
                     enabled=enabled,
+                    tabs=tabs,
+                    sidebar=sidebar,
                 ),
             )
 

@@ -123,6 +123,10 @@ class StreamMedia:
             chunks = math.ceil(file_size / 1024 / 1024)
             offset += chunks
 
-        async for chunk in self.get_file(file_id_obj, file_size, limit, offset):
-            await sleep(0)
-            yield chunk
+        stream = self.get_file(file_id_obj, file_size, limit, offset)
+        try:
+            async for chunk in stream:
+                await sleep(0)
+                yield chunk
+        finally:
+            await stream.aclose()

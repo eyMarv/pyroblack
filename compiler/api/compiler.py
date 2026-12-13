@@ -25,6 +25,9 @@ import json
 import os
 import re
 import shutil
+import hashlib
+import time
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from typing import NamedTuple
@@ -33,6 +36,7 @@ from typing import NamedTuple
 # from black import format_str, FileMode
 
 HOME_PATH = Path("compiler/api")
+COMPILER_VERSION = "pyroblack-api-compiler/1"
 DESTINATION_PATH = Path("pyrogram/raw")
 NOTICE_PATH = "NOTICE"
 
@@ -251,12 +255,22 @@ def start(format: bool = False) -> None:
     shutil.rmtree(DESTINATION_PATH / "functions", ignore_errors=True)
     shutil.rmtree(DESTINATION_PATH / "base", ignore_errors=True)
 
+    schema_source = os.environ.get("PYROBLACK_SCHEMA_SOURCE")
+    if schema_source is None:
+        schema_source = (
+            "main_api_preview.tl"
+            if os.environ.get("PYROBLACK_EXPERIMENTAL_SCHEMA") == "1"
+            else "main_api.tl"
+        )
+
     with (
         open(HOME_PATH / "source/auth_key.tl") as f1,
         open(HOME_PATH / "source/sys_msgs.tl") as f2,
-        open(HOME_PATH / "source/main_api.tl") as f3,
+        open(HOME_PATH / "source" / schema_source) as f3,
     ):
-        schema = (f1.read() + f2.read() + f3.read()).splitlines()
+        schema_text = f1.read() + f2.read() + f3.read()
+        schema = schema_text.splitlines()
+        schema_sha256 = hashlib.sha256(schema_text.encode()).hexdigest()
 
     with (
         open(HOME_PATH / "template/type.txt") as f1,
@@ -345,7 +359,10 @@ def start(format: bool = False) -> None:
         d[qualtype].append(c.qualname)
 
         if c.section == "types":
-            key = c.namespace
+            # The abstract base belongs to the type namespace, which is not
+            # always the constructor namespace (e.g. walletStakingPrepared
+            # returns wallet.StakingPrepared).
+            key = c.typespace
 
             if key not in namespaces_to_types:
                 namespaces_to_types[key] = []
@@ -736,7 +753,18 @@ def start(format: bool = False) -> None:
     with open(DESTINATION_PATH / "all.py", "w", encoding="utf-8") as f:
         f.write(notice + "\n\n")
         f.write(WARNING + "\n\n")
-        f.write(f"layer = {layer}\n\n")
+        generated_at_unix = int(os.environ.get("SOURCE_DATE_EPOCH", time.time()))
+        generated_at = datetime.fromtimestamp(
+            generated_at_unix, tz=timezone.utc
+        ).isoformat()
+        schema_preview = schema_source != "main_api.tl"
+        f.write(f"layer = {layer}\n")
+        f.write(f'schema_source = "{schema_source}"\n')
+        f.write(f'schema_sha256 = "{schema_sha256}"\n')
+        f.write(f"schema_preview = {schema_preview!r}\n")
+        f.write(f'compiler_version = "{COMPILER_VERSION}"\n')
+        f.write(f"generated_at_unix = {generated_at_unix}\n")
+        f.write(f'generated_at = "{generated_at}"\n\n')
         f.write("objects = {")
 
         for c in combinators:

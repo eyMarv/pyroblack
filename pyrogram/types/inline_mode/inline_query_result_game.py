@@ -63,7 +63,6 @@ class InlineQueryResultGame(InlineQueryResult):
         return raw.types.InputBotInlineResultGame(
             id=self.id,
             short_name=self.game_short_name,
-            title=self.first_name,
             send_message=raw.types.InputBotInlineMessageGame(
                 reply_markup=await self.reply_markup.write(client)
                 if self.reply_markup

@@ -28,9 +28,11 @@ from .get_forum_topic import GetForumTopic
 from .get_forum_topic_icon_stickers import GetForumTopicIconStickers
 from .get_forum_topics import GetForumTopics
 from .hide_forum_topic import HideForumTopic
+from .pin_forum_topic import PinForumTopic
 from .reopen_forum_topic import ReopenForumTopic
 from .toggle_forum_topic_is_pinned import ToggleForumTopicIsPinned
 from .unhide_forum_topic import UnhideForumTopic
+from .unpin_forum_topic import UnpinForumTopic
 
 
 class ChatTopics(
@@ -42,8 +44,10 @@ class ChatTopics(
     GetForumTopicIconStickers,
     GetForumTopics,
     HideForumTopic,
+    PinForumTopic,
     ReopenForumTopic,
     UnhideForumTopic,
+    UnpinForumTopic,
     ToggleForumTopicIsPinned,
 ):
     pass

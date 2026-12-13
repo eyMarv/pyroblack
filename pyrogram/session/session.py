@@ -33,10 +33,11 @@ from hashlib import sha1
 from io import BytesIO
 
 import pyrogram
-from pyrogram import raw
+from pyrogram import raw, utils
 from pyrogram.crypto import mtproto
 from pyrogram.errors import (
     AuthKeyDuplicated,
+    AuthKeyUnregistered,
     BadMsgNotification,
     FloodPremiumWait,
     FloodWait,
@@ -117,6 +118,10 @@ class Session:
     # unbounded number of pending requests.
     MAX_INFLIGHT_PACKETS = int(os.environ.get("PYROBLACK_MAX_INFLIGHT_PACKETS", 16))
     MAX_INFLIGHT_MEDIA = int(os.environ.get("PYROBLACK_MAX_INFLIGHT_MEDIA", 6))
+    MAX_PENDING_UPDATES = int(os.environ.get("PYROBLACK_MAX_PENDING_UPDATES", 256))
+    FUTURE_SALTS_COUNT = 64
+    FUTURE_SALTS_THRESHOLD = 60
+    FUTURE_SALTS_INTERVAL = 60
     # Below this size crypto runs inline on the loop: a thread hand-off costs a
     # flat ~100us while decrypting a small packet costs microseconds. Only used
     # when the native MTProto pack/unpack is available — the pure-Python IGE is
@@ -171,6 +176,9 @@ class Session:
         self.msg_factory = MsgFactory()
 
         self.salt = 0
+        self.salt_valid_until = 0.0
+        self.future_salts = []
+        self._future_salts_requested_at = 0.0
 
         self.pending_acks = set()
 
@@ -181,6 +189,9 @@ class Session:
         self._handler_lock = asyncio.Lock()
         self._packet_tasks = set()
         self._packet_semaphore = asyncio.Semaphore(Session.MAX_INFLIGHT_PACKETS)
+        self._update_semaphore = asyncio.Semaphore(1)
+        self._pending_updates = 0
+        self._dropped_updates = 0
         self._invoke_semaphore = (
             asyncio.Semaphore(Session.MAX_INFLIGHT_MEDIA) if is_media else None
         )
@@ -215,6 +226,27 @@ class Session:
 
         self.last_packet_received = 0.0
         self.last_used = time.monotonic()
+        self.recovery_stats = {
+            "restarts": 0,
+            "start_failures": 0,
+            "transport_failures": 0,
+            "fatal_auth_failures": 0,
+            "last_error": None,
+        }
+
+    @property
+    def backpressure_stats(self) -> dict:
+        return {
+            "pending_update_batches": self._pending_updates,
+            "dropped_update_batches": self._dropped_updates,
+            "pending_packets": len(self._packet_tasks),
+            "inflight_requests": len(self.results),
+            "restarts": self.recovery_stats["restarts"],
+            "start_failures": self.recovery_stats["start_failures"],
+            "transport_failures": self.recovery_stats["transport_failures"],
+            "fatal_auth_failures": self.recovery_stats["fatal_auth_failures"],
+            "last_error": self.recovery_stats["last_error"],
+        }
 
     @property
     def is_restarting(self) -> bool:
@@ -242,12 +274,28 @@ class Session:
                     "mode": getattr(self.client, "connection_mode", 1),
                     "crypto_executor": pyrogram.crypto_executor,
                     "loop": self.client.loop,
+                    "protocol_factory": getattr(self.client, "protocol_factory", None),
                 }
-                if self.server_address is not None and self.port is not None:
+                if (
+                    self.server_address is not None
+                    and self.port is not None
+                    and attempts == 1
+                ):
                     connect_kwargs["server_address"] = self.server_address
                     connect_kwargs["port"] = self.port
+                else:
+                    address, port = self.client._get_dc_endpoint(
+                        self.dc_id,
+                        test_mode=self.test_mode,
+                        ipv6=self.client.ipv6,
+                        media=self.is_media,
+                        cdn=self.is_cdn,
+                        attempt=attempts - 1,
+                    )
+                    connect_kwargs["server_address"] = address
+                    connect_kwargs["port"] = port
 
-                self.connection = self.client.connection_factory(
+                connection = self.client.connection_factory(
                     self.dc_id,
                     self.test_mode,
                     self.client.ipv6,
@@ -257,7 +305,10 @@ class Session:
                 )
 
                 try:
-                    await self.connection.connect()
+                    await connection.connect()
+                    # Publish the transport only after the TCP handshake has
+                    # completed; callers must never observe a half-open socket.
+                    self.connection = connection
 
                     self.network_task = self.client.loop.create_task(
                         self.network_worker()
@@ -268,7 +319,7 @@ class Session:
                     )
 
                     if not self.is_cdn:
-                        await self.send(
+                        config = await self.send(
                             raw.functions.InvokeWithLayer(
                                 layer=layer,
                                 query=raw.functions.InitConnection(
@@ -293,6 +344,10 @@ class Session:
                             ),
                             timeout=self.START_TIMEOUT,
                         )
+                        if isinstance(config, raw.types.Config):
+                            self.client._set_dc_options(
+                                config.dc_options, config.expires
+                            )
 
                     self.ping_task = self.client.loop.create_task(self.ping_worker())
 
@@ -306,9 +361,13 @@ class Session:
 
                 except AuthKeyDuplicated as e:
                     self._start_exc = e
+                    self.recovery_stats["fatal_auth_failures"] += 1
+                    self.recovery_stats["last_error"] = type(e).__name__
                     await self._stop()
                     raise
                 except (OSError, TimeoutError, RPCError) as e:
+                    self.recovery_stats["start_failures"] += 1
+                    self.recovery_stats["last_error"] = type(e).__name__
                     await self._stop()
                     if attempts >= self.MAX_RETRIES:
                         self._start_exc = e
@@ -398,6 +457,7 @@ class Session:
 
         if self.connection:
             await self.connection.close()
+            self.connection = None
 
         # Wake every in-flight request so it re-checks state (and retries via
         # invoke) instead of hanging until its own timeout.
@@ -433,6 +493,7 @@ class Session:
 
         async with self._restart_lock:
             self._restart_done.clear()
+            self.recovery_stats["restarts"] += 1
             try:
                 await self._stop()
 
@@ -606,7 +667,7 @@ class Session:
             elif isinstance(msg.body, raw.types.Pong):
                 msg_id = msg.body.msg_id
             elif self.client is not None:
-                self.client.loop.create_task(self.client.handle_updates(msg.body))
+                self._schedule_update(msg.body)
 
             if msg_id in self.results:
                 self.results[msg_id].value = getattr(msg.body, "result", msg.body)
@@ -624,6 +685,37 @@ class Session:
                 await self.send(raw.types.MsgsAck(msg_ids=ack_ids), False)
             except (OSError, TimeoutError):
                 pass
+
+    def _current_salt(self, server_time: float) -> int:
+        """Return the salt valid now, promoting cached future salts."""
+        while self.future_salts and self.future_salts[0].valid_since <= server_time:
+            salt = self.future_salts.pop(0)
+            self.salt = salt.salt
+            self.salt_valid_until = salt.valid_until
+        return self.salt
+
+    async def _update_future_salts(self) -> None:
+        server_time = MsgId.now()
+
+        if server_time - self._future_salts_requested_at < self.FUTURE_SALTS_INTERVAL:
+            return
+
+        self._current_salt(server_time)
+
+        if (
+            self.future_salts
+            and self.salt_valid_until - server_time > self.FUTURE_SALTS_THRESHOLD
+        ):
+            return
+
+        self._future_salts_requested_at = server_time
+        future_salts = await self.send(
+            raw.functions.GetFutureSalts(num=self.FUTURE_SALTS_COUNT),
+            timeout=self.START_TIMEOUT,
+        )
+        self.future_salts = sorted(
+            future_salts.salts, key=lambda salt: salt.valid_since
+        )
 
     async def ping_worker(self) -> None:
         log.info("PingTask started")
@@ -651,6 +743,13 @@ class Session:
                 # belong to for as long as the client runs.
                 await self.flush_acks()
 
+            try:
+                await self._update_future_salts()
+            except (OSError, TimeoutError, RPCError) as e:
+                log.debug(
+                    "Could not refresh future salts: %s: %s", type(e).__name__, e
+                )
+
         log.info("PingTask stopped")
 
     async def flush_acks(self) -> None:
@@ -665,6 +764,40 @@ class Session:
         log.debug("Sending %s acks", len(ack_ids))
 
         await self.send(raw.types.MsgsAck(msg_ids=ack_ids), False)
+
+
+    def _schedule_update(self, body) -> None:
+        if self._pending_updates >= Session.MAX_PENDING_UPDATES:
+            self._dropped_updates += 1
+
+            if self._dropped_updates == 1:
+                log.warning(
+                    "Dropping %s: %s update batches are already waiting for handlers",
+                    type(body).__name__,
+                    self._pending_updates,
+                )
+            return
+
+        task = utils.run_in_background(self._run_update(body), self.client.loop)
+        self._pending_updates += 1
+        task.add_done_callback(self._update_done)
+
+    def _update_done(self, _task: asyncio.Task) -> None:
+        self._pending_updates -= 1
+
+        if (
+            self._dropped_updates
+            and self._pending_updates <= Session.MAX_PENDING_UPDATES // 2
+        ):
+            log.warning(
+                "Dropped %s update batches while handlers were busy",
+                self._dropped_updates,
+            )
+            self._dropped_updates = 0
+
+    async def _run_update(self, body) -> None:
+        async with self._update_semaphore:
+            await self.client.handle_updates(body)
 
     async def recv_worker(self):
         """Alias of :meth:`network_worker` (pyroblack <= 2.7.2 name)."""
@@ -691,17 +824,29 @@ class Session:
                 )
 
                 if self.is_started.is_set():
-                    self.client.loop.create_task(self.restart())
+                    utils.run_in_background(self.restart(), self.client.loop)
 
                 break
 
             if packet is None or len(packet) == 4:
                 if packet:
-                    reason = self.TRANSPORT_ERRORS.get(
-                        -int.from_bytes(packet, "little", signed=True),
-                        "unknown error",
-                    )
+                    error_code = -int.from_bytes(packet, "little", signed=True)
+                    reason = self.TRANSPORT_ERRORS.get(error_code, "unknown error")
                     log.warning(f"Server sent transport error: {reason}")
+
+                    if error_code == 404:
+                        # Reconnecting with an unknown auth key can never succeed;
+                        # classify it as fatal instead of restarting forever.
+                        error = AuthKeyUnregistered()
+                        self._start_exc = error
+                        self.recovery_stats["fatal_auth_failures"] += 1
+                        self.recovery_stats["last_error"] = type(error).__name__
+                        self._fail_pending(error)
+                        await self.stop()
+                        break
+
+                    self.recovery_stats["transport_failures"] += 1
+                    self.recovery_stats["last_error"] = f"TransportError{error_code}"
                     self._fail_pending(
                         ConnectionResetError(f"Transport error: {reason}")
                     )
@@ -714,7 +859,7 @@ class Session:
                     break
 
                 if self.is_started.is_set():
-                    self.client.loop.create_task(self.restart())
+                    utils.run_in_background(self.restart(), self.client.loop)
 
                 break
 
@@ -754,6 +899,7 @@ class Session:
         # second time through ``len(body)``.
         message = self.msg_factory(data, len(serialized))
         msg_id = message.msg_id
+        salt = self._current_salt(MsgId.now())
 
         if wait_response:
             self.results[msg_id] = Result()
@@ -774,7 +920,7 @@ class Session:
                     msg_id,
                     message.seq_no,
                     serialized,
-                    self.salt,
+                    salt,
                     self.session_id,
                     self.auth_key,
                     self.auth_key_id,
@@ -786,7 +932,7 @@ class Session:
                     msg_id,
                     message.seq_no,
                     serialized,
-                    self.salt,
+                    salt,
                     self.session_id,
                     self.auth_key,
                     self.auth_key_id,
@@ -820,6 +966,8 @@ class Session:
 
             if result is ConnectionLost:
                 raise ConnectionResetError("Connection lost while awaiting a response")
+            if isinstance(result, (AuthKeyUnregistered, AuthKeyDuplicated)):
+                raise result
             if isinstance(result, BaseException):
                 raise ConnectionResetError(str(result))
             if result is None:

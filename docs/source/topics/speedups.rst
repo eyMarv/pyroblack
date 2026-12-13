@@ -29,6 +29,15 @@ Usage
 
 pyroblack will automatically make use of TgCrypto when detected, all you need to do is to install it.
 
+Crypto backend selection
+------------------------
+
+The ``auto`` crypto mode prefers ``TgCrypto-pyroblack`` and falls back to the
+pure-Python implementation. ``PYROBLACK_CRYPTO_BACKEND`` can force
+``tgcrypto``, ``warpcrypto``, or ``pyaes``. WarpCrypto remains opt-in rather
+than replacing the established default automatically; benchmark both native
+backends on the target machine before selecting it for a deployment.
+
 uvloop
 ------
 

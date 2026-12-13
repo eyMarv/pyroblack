@@ -76,13 +76,18 @@ class TCPIntermediateO(TCP):
         await super().send(nonce)
 
     async def send(self, data: bytes, *args) -> None:
-        payload = await self.loop.run_in_executor(
-            self.crypto_executor,
-            aes.ctr256_encrypt,
-            pack("<i", len(data)) + data,
-            *self.encrypt,
-        )
-        await super().send(payload)
+        if len(data) > self.MAX_FRAME_SIZE:
+            msg = f"MTProto frame too large: {len(data)} bytes"
+            raise ValueError(msg)
+
+        async with self.lock:
+            payload = await self.loop.run_in_executor(
+                self.crypto_executor,
+                aes.ctr256_encrypt,
+                pack("<i", len(data)) + data,
+                *self.encrypt,
+            )
+            await self._send_unlocked(payload)
 
     async def recv(self, length: int = 0) -> bytes | None:
         length = await super().recv(4)
@@ -92,7 +97,12 @@ class TCPIntermediateO(TCP):
 
         length = aes.ctr256_decrypt(length, *self.decrypt)
 
-        data = await super().recv(unpack("<i", length)[0])
+        frame_size = unpack("<i", length)[0]
+        if frame_size < 0 or frame_size > self.MAX_FRAME_SIZE:
+            msg = f"invalid MTProto frame size: {frame_size} bytes"
+            raise OSError(msg)
+
+        data = await super().recv(frame_size)
 
         if data is None:
             return None

@@ -23,6 +23,8 @@
 
 from .add_contact import AddContact
 from .delete_contacts import DeleteContacts
+from .import_no_paid_messages_token import ImportNoPaidMessagesToken
+from .export_no_paid_messages_token import ExportNoPaidMessagesToken
 from .get_blocked_message_senders import GetBlockedMessageSenders
 from .get_contacts import GetContacts
 from .get_contacts_count import GetContactsCount
@@ -34,6 +36,8 @@ from .set_contact_note import SetContactNote
 class Contacts(
     AddContact,
     DeleteContacts,
+    ImportNoPaidMessagesToken,
+    ExportNoPaidMessagesToken,
     GetContacts,
     GetContactsCount,
     ImportContacts,

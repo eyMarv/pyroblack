@@ -140,8 +140,6 @@ class CreateStickerSet:
                 short_name=short_name,
                 stickers=[raw.types.InputStickerSetItem(document=media, emoji=emoji)],
                 masks=masks,
-                animated=animated,
-                videos=videos,
                 emojis=emojis,
             ),
         )

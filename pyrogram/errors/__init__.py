@@ -36,18 +36,54 @@ from typing import Optional
 from .pyromod.listener_stopped import ListenerStopped
 from .pyromod.listener_timeout import ListenerTimeout
 from .rpc_error import RPCError, UnknownError
+from .transfer_errors import (
+    DownloadWorkerError,
+    FileReferenceRefreshError,
+    FloodExhaustedError,
+    InvalidFileSizeError,
+    PartialDownloadError,
+    StorageLockConflictError,
+    TransferCancelledError,
+    TransferError,
+)
+from .transfer_errors import (
+    DownloadWorkerError,
+    FileReferenceRefreshError,
+    FloodExhaustedError,
+    InvalidFileSizeError,
+    PartialDownloadError,
+    StorageLockConflictError,
+    TransferCancelledError,
+    TransferError,
+)
 
 # pyroblack <= 2.7.6 published ``__all__`` here (including every generated RPC
 # error name). It is rebuilt below, after the exception classes are defined.
 __all__ = [
     "BadMsgNotification",
     "CDNFileHashMismatch",
+    "DownloadWorkerError",
+    "FileReferenceRefreshError",
+    "FloodExhaustedError",
+    "InvalidFileSizeError",
+    "PartialDownloadError",
+    "StorageLockConflictError",
+    "TransferCancelledError",
+    "TransferError",
     "ListenerStopped",
     "ListenerTimeout",
     "RPCError",
     "SecurityCheckMismatch",
     "SecurityError",
     "UnknownError",
+    "DownloadWorkerError",
+    "FileReferenceRefreshError",
+    "FloodExhaustedError",
+    "InvalidFileSizeError",
+    "PartialDownloadError",
+    "StorageLockConflictError",
+    "TransferCancelledError",
+    "TransferError",
 ]
 
 

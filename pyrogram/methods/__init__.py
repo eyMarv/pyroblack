@@ -29,6 +29,7 @@ from .chat_topics import ChatTopics
 from .chats import Chats
 from .contacts import Contacts
 from .decorators import Decorators
+from .ephemeral import Ephemeral
 from .folders import Folders
 from .invite_links import InviteLinks
 from .messages import Messages
@@ -41,10 +42,12 @@ from .stickers import Stickers
 from .stories import Stories
 from .users import Users
 from .utilities import Utilities
+from .wallet import Wallet
 
 
 class Methods(
     Decorators,
+    Ephemeral,
     Advanced,
     Auth,
     Account,
@@ -65,5 +68,6 @@ class Methods(
     TelegramBusiness,
     Users,
     Utilities,
+    Wallet,
 ):
     pass

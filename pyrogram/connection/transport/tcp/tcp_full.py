@@ -52,6 +52,10 @@ class TCPFull(TCP):
         self.seq_no = 0
 
     async def send(self, data: bytes, *args) -> None:
+        if len(data) > self.MAX_FRAME_SIZE:
+            msg = f"MTProto frame too large: {len(data)} bytes"
+            raise ValueError(msg)
+
         data = pack("<II", len(data) + 12, self.seq_no) + data
         data += pack("<I", crc32(data))
         self.seq_no += 1
@@ -64,7 +68,12 @@ class TCPFull(TCP):
         if length is None:
             return None
 
-        packet = await super().recv(unpack("<I", length)[0] - 4)
+        packet_size = unpack("<I", length)[0]
+        if packet_size < 12 or packet_size > self.MAX_FRAME_SIZE + 12:
+            msg = f"invalid MTProto frame size: {packet_size} bytes"
+            raise OSError(msg)
+
+        packet = await super().recv(packet_size - 4)
 
         if packet is None:
             return None

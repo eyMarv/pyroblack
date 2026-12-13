@@ -23,6 +23,7 @@
 from typing import TYPE_CHECKING
 
 from pyrogram.session import Session
+from pyrogram.session.internals import DataCenter
 
 if TYPE_CHECKING:
     import pyrogram
@@ -48,11 +49,33 @@ class Connect:
 
         await self.load_session()
 
+        dc_id = await self.storage.dc_id()
+        test_mode = await self.storage.test_mode()
+        server_address = None
+        port = None
+
+        # Older/custom storage engines may not persist endpoints. When they
+        # do, pin reconnects to the endpoint recorded for this session; fill
+        # missing values once from the static DC table for migrated sessions.
+        if callable(getattr(self.storage, "server_address", None)):
+            server_address = await self.storage.server_address()
+        if callable(getattr(self.storage, "port", None)):
+            port = await self.storage.port()
+
+        if server_address is None or port is None:
+            server_address, port = DataCenter(dc_id, test_mode, self.ipv6, False)
+            if callable(getattr(self.storage, "server_address", None)):
+                await self.storage.server_address(server_address)
+            if callable(getattr(self.storage, "port", None)):
+                await self.storage.port(port)
+
         self.session = Session(
             self,
-            await self.storage.dc_id(),
+            dc_id,
             await self.storage.auth_key(),
-            await self.storage.test_mode(),
+            test_mode,
+            server_address=server_address,
+            port=port,
         )
 
         await self.session.start()

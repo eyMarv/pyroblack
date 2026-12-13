@@ -78,6 +78,13 @@ from .shipping_address import ShippingAddress
 from .successful_payment import SuccessfulPayment
 from .switch_inline_query_chosen_chat import SwitchInlineQueryChosenChat
 from .web_app_info import WebAppInfo
+from .widget_query_wallet import WidgetQueryWallet
+from .widget_query_type import WidgetQueryTypeSignData
+from .widget_query_type import WidgetQueryTypeSentTransaction
+from .widget_query_type import WidgetQueryTypeData
+from .widget_query_type import WidgetQueryType
+from .widget_query import WidgetQuery
+from .shared_widget_query import SharedWidgetQuery
 
 __all__ = [
     "BotAccessSettings",
@@ -134,4 +141,11 @@ __all__ = [
     "SuccessfulPayment",
     "SwitchInlineQueryChosenChat",
     "WebAppInfo",
+    "WidgetQueryWallet",
+    "WidgetQueryTypeSignData",
+    "WidgetQueryTypeSentTransaction",
+    "WidgetQueryTypeData",
+    "WidgetQueryType",
+    "WidgetQuery",
+    "SharedWidgetQuery",
 ]

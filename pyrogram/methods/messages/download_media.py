@@ -291,6 +291,51 @@ class DownloadMedia:
 
             file_id_obj = FileId.decode(file_id_str)
 
+            if isinstance(message, types.Message) and getattr(message, "chat", None):
+                source_message = message
+
+                async def _refresh_file_reference() -> bool:
+                    try:
+                        fresh = await self.get_messages(
+                            chat_id=source_message.chat.id,
+                            message_ids=source_message.id,
+                            replies=0,
+                        )
+                    except Exception:
+                        return False
+
+                    candidates = []
+                    if getattr(fresh, "photo", None) and fresh.photo.sizes:
+                        candidates.append(fresh.photo.sizes[-1])
+                    if getattr(fresh, "media", None):
+                        candidates.append(getattr(fresh, fresh.media.value, None))
+                    if getattr(fresh, "paid_media", None):
+                        for paid_media in getattr(
+                            fresh.paid_media, "paid_media", []
+                        ):
+                            candidates.append(getattr(paid_media, "photo", None))
+                            candidates.append(getattr(paid_media, "video", None))
+
+                    for candidate in candidates:
+                        fresh_file_id = getattr(candidate, "file_id", None)
+                        if not fresh_file_id:
+                            continue
+                        try:
+                            decoded = FileId.decode(fresh_file_id)
+                        except Exception:
+                            continue
+                        if (
+                            decoded.media_id == file_id_obj.media_id
+                            and decoded.access_hash == file_id_obj.access_hash
+                        ):
+                            file_id_obj.file_reference = decoded.file_reference
+                            return bool(decoded.file_reference)
+                    return False
+
+                self._register_file_reference_refresher(
+                    file_id_obj, _refresh_file_reference
+                )
+
             file_type = file_id_obj.file_type
             media_file_name = getattr(media, "file_name", "")  # TODO
             file_size = getattr(media, "file_size", 0)
@@ -358,7 +403,7 @@ class DownloadMedia:
             if block:
                 dledmedia.append(await downloader)
             else:
-                utils.get_event_loop().create_task(downloader)
+                utils.run_in_background(downloader, utils.get_event_loop())
 
         return (
             types.List(dledmedia)
